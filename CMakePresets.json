@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "msvc-2022",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "QT_ROOT": {
+          "type": "PATH",
+          "value": "$env{QT_ROOT}"
+        },
+        "PYTHON_ROOT": {
+          "type": "PATH",
+          "value": "$env{PYTHON_ROOT}"
+        }
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configuration": "RelWithDebInfo",
+      "configurePreset": "msvc-2022"
+    }
+  ]
+}

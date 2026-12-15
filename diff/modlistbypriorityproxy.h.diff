@@ -1,0 +1,22 @@
+diff --git "a/.\\build\\mo2-src\\modorganizer\\src\\modlistbypriorityproxy.h" "b/.\\build\\mo2-src\\modorganizer\\src\\modlistbypriorityproxy copy.h"
+index 5617d22..b986d74 100644
+--- "a/modorganizer/src/modlistbypriorityproxy.h"
++++ "b/modorganizer/src/modlistbypriorityproxy.h"	
+@@ -66,7 +66,7 @@ protected slots:
+   void onModelDataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight,
+                           const QVector<int>& roles = QVector<int>());
+ 
+-private:
++public:
+   // fill the mapping from index to item (required by buildTree), should
+   // only be used for full model reset because it destroys existing references
+   // to tree items
+@@ -104,7 +104,7 @@ private:
+   TreeItem m_Root;
+   std::map<unsigned int, std::unique_ptr<TreeItem>> m_IndexToItem;
+ 
+-private:
++public:
+   OrganizerCore& m_core;
+   Profile* m_profile;
+ 

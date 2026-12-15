@@ -1,0 +1,13 @@
+diff --git "a/.\\build\\mo2-src\\modorganizer\\src\\modlistviewactions.h" "b/.\\build\\mo2-src\\modorganizer\\src\\modlistviewactions copy.h"
+index ad20e78..e0ad6c7 100644
+--- "a/modorganizer/src/modlistviewactions.h"
++++ "b/modorganizer/src/modlistviewactions.h"	
+@@ -174,7 +174,7 @@ private:
+   //
+   void checkModsForUpdates(std::multimap<QString, int> const& IDs) const;
+ 
+-private:
++protected:
+   OrganizerCore& m_core;
+   FilterList& m_filters;
+   CategoryFactory& m_categories;

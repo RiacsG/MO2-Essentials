@@ -1,0 +1,31 @@
+diff --git "a/.\\modorganizer\\src\\modlistview.h" "b/.\\modorganizer\\src\\modlistview copy.h"
+index f4b4e39..9b879ee 100644
+--- "a/modorganizer/src/modlistview.h"
++++ "b/modorganizer/src/modlistview.h"	
+@@ -140,7 +140,7 @@ public slots:
+   //
+   void setHighlightedMods(const std::vector<unsigned int>& pluginIndices);
+ 
+-protected:
++public:
+   // map from/to the view indexes to the model
+   //
+   QModelIndex indexModelToView(const QModelIndex& index) const;
+@@ -200,7 +200,7 @@ private:  // friend classes
+   friend class ModListViewActions;
+   friend class ModListViewMarkingScrollBar;
+ 
+-private:  // private structures
++protected:  // private structures
+   struct ModListViewUi
+   {
+     // the group by combo box
+@@ -260,7 +260,7 @@ private:  // private structures
+     NEXUS_ID = 2
+   };
+ 
+-private:  // private functions
++protected:  // private functions
+   void onModPrioritiesChanged(const QModelIndexList& indices);
+   void onModInstalled(const QString& modName);
+   void onModFilterActive(bool filterActive);
