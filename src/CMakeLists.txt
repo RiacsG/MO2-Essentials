@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.30)
 
 add_library(SubSeparator SHARED)
 
+# 2026-12-15: keep the linker PDB reference independent of the build machine.
+# The actual PDB and diagnostic instrumentation remain unchanged.
+if(MSVC)
+    target_link_options(SubSeparator PRIVATE "/PDBALTPATH:SubSeparator.pdb")
+endif()
+
 option(MO2_ESSENTIALS_DIAGNOSTIC "Enable MO2 Essentials operation tracing" OFF)
 # Generate a configuration header instead of adding another compiler macro
 # to a target that reuses the native modorganizer precompiled header.

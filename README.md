@@ -32,6 +32,6 @@ Please use the GitHub Issues tab or the Nexus Bugs section rather than private m
 
 ## Source and license
 
-Public version **1.0.0** corresponds to internal revision **4.6.3d.2tjo**. Both editions use the same source with compile-time diagnostic tracing enabled or disabled. See [BUILD.md](BUILD.md), [CREDITS.md](CREDITS.md), [CHANGES.md](CHANGES.md) and [LICENSE](LICENSE).
+Public version **1.0.0** corresponds to internal revision **4.6.3d.2tjo**. Both editions use the same source with compile-time diagnostic tracing enabled or disabled. The final pre-publication rebuild omits the absolute developer PDB path. See [BUILD.md](BUILD.md), [CREDITS.md](CREDITS.md), [CHANGES.md](CHANGES.md) and [LICENSE](LICENSE).
 
 MO2 Essentials is a modified work based on goldghoti's Sub-Separator plugin and is distributed under GNU GPL version 3. No warranty is provided, as described in the license.
