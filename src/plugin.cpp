@@ -1,6 +1,11 @@
 #include "plugin.h"
+#include "branchplan.h"
+#include "deepplan.h"
+#include "suspensionplan.h"
+#include "selectionplan.h"
 
 #include <QAbstractProxyModel>
+#include <QAbstractItemDelegate>
 #include <QToolButton>
 #include <QSignalBlocker>
 #include <QEvent>
@@ -24,6 +29,7 @@
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QApplication>
+#include <QInputDialog>
 #include <QToolTip>
 #include <QKeySequence>
 #include <QKeyEvent>
@@ -32,6 +38,10 @@
 #include <QAction>
 #include <QWidgetAction>
 #include <QHBoxLayout>
+#include <QMessageBox>
+#include <QStatusBar>
+#include <QDir>
+#include "restoreguard.h"
 #include <QPushButton>
 #include <QStyleOptionMenuItem>
 #include <QStyleOptionSlider>
@@ -54,6 +64,7 @@
 #include <unordered_set>
 
 #include <log.h>
+#include <filesystemutilities.h>
 #include <report.h>
 #include <versioninfo.h>
 
@@ -64,7 +75,12 @@
 #include "settings.h"
 #include "debugtrace.h"
 #include "dropzones.h"
+#include "creationplan.h"
+#include "historyplan.h"
 #include "utils.h"
+#include "quickpages.h"
+#include "quickreset.h"
+#include "quickkeys.h"
 
 using namespace Qt::Literals::StringLiterals;
 
@@ -228,6 +244,13 @@ public:
         : QSlider(Qt::Horizontal, parent), m_surface(surface), m_foreground(foreground) {
         setAttribute(Qt::WA_Hover);
     }
+    int handleCenterAt(int value) const {
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        option.sliderPosition = value;
+        option.sliderValue = value;
+        return style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this).center().x();
+    }
 protected:
     void paintEvent(QPaintEvent*) override {
         QStyleOptionSlider option;
@@ -245,12 +268,11 @@ protected:
         painter.setPen(Qt::NoPen);
         painter.setBrush(blend(m_foreground, m_surface, isEnabled() ? 0.48 : 0.22));
         const int center = handle.center().y();
-        painter.drawRoundedRect(QRect(groove.left(), center - 1, groove.width(), 3), 1, 1);
-        const int w = std::min(11, handle.width());
-        const int h = std::min(15, handle.height());
+        painter.drawRoundedRect(QRectF(groove.left(), center - 1.5, groove.width(), 3), 1.5, 1.5);
+        const int diameter = std::min({15, handle.width(), handle.height()});
         painter.setBrush(!isEnabled() ? blend(m_foreground, m_surface, 0.32) :
             (isSliderDown() || underMouse() || hasFocus() ? accent : blend(accent, m_surface, 0.65)));
-        painter.drawRoundedRect(QRect(handle.center().x() - w / 2, center - h / 2, w, h), 2, 2);
+        painter.drawEllipse(QRectF(handle.center().x() - diameter / 2.0, center - diameter / 2.0, diameter, diameter));
         if (isEnabled() && hasFocus()) {
             QStyleOptionFocusRect focus;
             focus.initFrom(this);
@@ -271,6 +293,30 @@ protected:
 private:
     QColor m_surface;
     QColor m_foreground;
+};
+
+// Tick numbers share the native handle positions, including reversed layouts.
+class DepthScale final : public QWidget {
+public:
+    DepthScale(FadeRangeSlider* slider, const QColor& ink, QWidget* parent)
+        : QWidget(parent), m_slider(slider), m_ink(ink) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setPen(isEnabled() ? m_ink : palette().color(QPalette::Disabled, QPalette::WindowText));
+        const int labelWidth = fontMetrics().horizontalAdvance(QStringLiteral("5")) + 2;
+        for (int n = m_slider->minimum(); n <= m_slider->maximum(); ++n) {
+            const int center = m_slider->handleCenterAt(n);
+            const int x = std::clamp(center - labelWidth / 2, 0, std::max(0, width() - labelWidth));
+            painter.drawText(QRect(x, 0, labelWidth, height()), Qt::AlignCenter, QString::number(n));
+        }
+    }
+private:
+    FadeRangeSlider* m_slider;
+    QColor m_ink;
 };
 
 // Keep the signature hue independent of the theme, but adapt its contrast.
@@ -340,7 +386,16 @@ protected:
             close();
             return;
         }
+        if (rect().contains(event->position().toPoint())) { event->accept(); return; }
         QMenu::mousePressEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (rect().contains(event->position().toPoint())) { event->accept(); return; }
+        QMenu::mouseReleaseEvent(event);
+    }
+    void mouseDoubleClickEvent(QMouseEvent* event) override {
+        if (rect().contains(event->position().toPoint())) { event->accept(); return; }
+        QMenu::mouseDoubleClickEvent(event);
     }
 private:
     QPointer<QToolButton> m_button;
@@ -547,71 +602,53 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             target->addWidget(line);
         };
         auto* heading = new QLabel(QObject::tr("MO2 Essentials"), panel);
-        auto font = heading->font(); font.setBold(true); heading->setFont(font);
+        auto font = heading->font();
+        font.setBold(true);
+        if (font.pointSizeF()>0) font.setPointSizeF(font.pointSizeF()*1.12);
+        heading->setFont(font);
         auto* header = new QHBoxLayout;
-        auto* titleBlock = new QVBoxLayout;
-        titleBlock->setContentsMargins(0, 0, 0, 0);
-        titleBlock->setSpacing(0);
-        titleBlock->addWidget(heading);
-        header->addLayout(titleBlock, 1);
-        auto* reset = new QToolButton(panel);
-        reset->setText(QStringLiteral("↺"));
-        reset->setToolTip(QObject::tr("Reset to Defaults"));
-        reset->setAccessibleName(QObject::tr("Reset to Defaults"));
-        reset->setAutoRaise(true);
-        header->addWidget(reset, 0, Qt::AlignTop);
-        outer->addLayout(header);
+        header->setSpacing(10);
+        header->addWidget(heading);
         auto* revisionLabel = new QLabel(QObject::tr("Revision %1").arg(QStringLiteral(MO2_ESSENTIALS_REVISION)), panel);
         auto revisionFont = revisionLabel->font();
-        if (revisionFont.pointSizeF() > 1.0) revisionFont.setPointSizeF(revisionFont.pointSizeF() * 0.595);
+        if (revisionFont.pointSizeF() > 1.0) revisionFont.setPointSizeF(revisionFont.pointSizeF() * 0.88);
         revisionLabel->setFont(revisionFont);
         QColor revisionColor = foreground;
-        revisionColor.setAlpha(175);
+        revisionColor.setAlpha(185);
         revisionLabel->setStyleSheet(QStringLiteral("color: %1;").arg(revisionColor.name(QColor::HexArgb)));
-        titleBlock->addWidget(revisionLabel);
+        header->addWidget(revisionLabel);
+        header->addStretch(1);
+        auto* reset = new QToolButton(panel);
+        reset->setAutoRaise(true);
+        header->addWidget(reset);
+        outer->addLayout(header);
         addDivider(outer);
-        // One shared two-column grid keeps both full-width sections aligned.
-        auto* sections = new QGridLayout;
-        sections->setContentsMargins(0, 0, 0, 0);
-        sections->setHorizontalSpacing(24);
-        sections->setVerticalSpacing(8);
-        sections->setColumnStretch(0, 1);
-        sections->setColumnStretch(1, 1);
-        outer->addLayout(sections);
-        auto* visualHeading = new QVBoxLayout;
+        auto* sidebar=new QuickPages(panel,outer,reset,organizer,foreground,surface,edge);
+        auto makeGrid=[sidebar](int pageIndex) {
+            auto* grid=new QGridLayout;
+            grid->setContentsMargins(0,0,0,0);
+            grid->setHorizontalSpacing(20);
+            grid->setVerticalSpacing(7);
+            grid->setColumnStretch(0,1);
+            grid->setColumnStretch(1,1);
+            sidebar->columns[pageIndex]->addLayout(grid);
+            return grid;
+        };
+        auto* visualGrid=makeGrid(QuickPages::Visual);
+        auto* sections=makeGrid(QuickPages::Organization);
         auto* guideColumn = new QVBoxLayout;
         auto* fadeColumn = new QVBoxLayout;
-        auto* organizationDivider = new QVBoxLayout;
-        auto* organizationHeading = new QVBoxLayout;
         auto* placementColumn = new QVBoxLayout;
         auto* orderingColumn = new QVBoxLayout;
-        sections->addLayout(visualHeading, 0, 0, 1, 2);
-        sections->addLayout(guideColumn, 1, 0, Qt::AlignTop);
-        sections->addLayout(fadeColumn, 1, 1, Qt::AlignTop);
-        sections->addLayout(organizationDivider, 2, 0, 1, 2);
-        sections->addLayout(organizationHeading, 3, 0, 1, 2);
-        sections->addLayout(placementColumn, 4, 0, Qt::AlignTop);
-        sections->addLayout(orderingColumn, 4, 1, Qt::AlignTop);
-        for (auto* sectionLayout : {visualHeading, guideColumn, fadeColumn,
-                                    organizationDivider, organizationHeading,
-                                    placementColumn, orderingColumn}) {
+        visualGrid->addLayout(guideColumn, 0, 0, Qt::AlignTop);
+        visualGrid->addLayout(fadeColumn, 0, 1, Qt::AlignTop);
+        sections->addLayout(placementColumn, 2, 0, Qt::AlignTop);
+        sections->addLayout(orderingColumn, 2, 1, Qt::AlignTop);
+        for (auto* sectionLayout : {guideColumn, fadeColumn, placementColumn, orderingColumn}) {
             sectionLayout->setContentsMargins(0, 0, 0, 0);
             sectionLayout->setSpacing(0);
         }
-        addDivider(organizationDivider);
-        auto* form = organizationHeading;
-        auto addSection = [&](const QString& title, const QString& description) {
-            auto* label = new QLabel(title, panel);
-            auto sectionFont = label->font(); sectionFont.setBold(true); label->setFont(sectionFont);
-            label->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-            form->addWidget(label);
-            form->addSpacing(4);
-            auto* detail = new QLabel(description, panel);
-            detail->setWordWrap(true);
-            detail->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-            detail->setMinimumWidth(200);
-            form->addWidget(detail);
-        };
+        auto* form=placementColumn;
         std::map<QComboBox*, QLabel*> choiceCaptions;
         auto addChoice = [&](const QString& label, const QString& key, const QStringList& choices, const QString& tooltip, int first = 0, int fallback = 0, const QList<int>& ids = {}, bool hasFadeRange = false) {
             auto* combo = new QComboBox(panel);
@@ -638,8 +675,7 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             });
             return combo;
         };
-        addSection(QObject::tr("Organization"), QObject::tr("Control how mods and separators behave."));
-        form = placementColumn;
+
         addChoice(QObject::tr("Detachment placement"), QString::fromLatin1(Settings::keys::dragDropBehavior), {QObject::tr("Above sub-separators"), QObject::tr("Below sub-separators")}, QObject::tr("Choose where ordinary mods are placed when moved out of sub-separators."), 0, 1);
         form = orderingColumn;
         addChoice(QObject::tr("Detachment ordering"), QString::fromLatin1(Settings::keys::detachmentOrdering), {QObject::tr("Original priority"), QObject::tr("Detachment sequence")}, QObject::tr("Choose whether detached mods follow their original priority or the order in which they were detached."), 0, 1);
@@ -649,34 +685,30 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             column->setContentsMargins(0, 0, 0, 0);
             column->setSpacing(0);
         }
-        sections->addLayout(ownershipColumn, 5, 0, Qt::AlignTop);
-        sections->addLayout(nestingColumn, 5, 1, Qt::AlignTop);
+        sections->addLayout(ownershipColumn, 1, 0, Qt::AlignTop);
+        sections->addLayout(nestingColumn, 1, 1, Qt::AlignTop);
         form = ownershipColumn;
         addChoice(QObject::tr("Separator group behavior"), QString::fromLatin1(Settings::keys::separatorOwnership),
             {QObject::tr("Automatic adoption"), QObject::tr("Preserve membership")}, QObject::tr("Automatic adoption includes eligible additional mods when moving complete separator groups. Preserve membership retains the existing group movement behavior without automatically adding newly acquired positional members to the selection."), 0, 0, {1, 0});
         form = nestingColumn;
-        addChoice(QObject::tr("Direct separator nesting"), QString::fromLatin1(Settings::keys::directSeparatorNesting),
-            {QObject::tr("Enabled"), QObject::tr("Disabled")}, QObject::tr("Allow eligible separators to nest when dropped directly onto a main separator. Does not affect ordinary mod drops, between-row reordering, context menus or nesting hotkeys."), 0, 0, {1, 0});
+        auto* directNestingCombo = addChoice(QObject::tr("Direct separator nesting"), QString::fromLatin1(Settings::keys::directSeparatorNesting),
+            {QObject::tr("Enabled"), QObject::tr("Disabled")}, QObject::tr("Allow eligible separators to nest when dropped directly onto a separator, within the supported depth limit. Does not affect ordinary mod drops, between-row reordering, context menus or nesting hotkeys."), 0, 0, {1, 0});
 #if MO2_ESSENTIALS_EXPERIMENTAL_DRAG_COLOR
         auto* experimentalSection = new QVBoxLayout;
         experimentalSection->setContentsMargins(0, 0, 0, 0);
         experimentalSection->setSpacing(0);
-        sections->addLayout(experimentalSection, 6, 0, 1, 2);
+        visualGrid->addLayout(experimentalSection, 1, 0, 1, 2);
         form = experimentalSection;
         addDivider(experimentalSection);
         experimentalSection->addSpacing(8);
-        addSection(QObject::tr("Experimental"), QObject::tr("Experimental visual transitions."));
         addChoice(QObject::tr("Drag Color Transition"), QString::fromLatin1(Settings::keys::dragColorTransition), {QObject::tr("Current"), QObject::tr("Extended")}, QObject::tr("Choose how drag feedback colors transition along guides."));
 #endif
-        form = visualHeading;
-        addSection(QObject::tr("Visual Layout"), QObject::tr("Customize your mod list's visual hierarchy."));
         form = guideColumn;
         auto* guideModeCombo = addChoice(QObject::tr("Guide mode"), QString::fromLatin1(Settings::keys::visualGuides), {QObject::tr("Combined"), QObject::tr("Hierarchy guides"), QObject::tr("Boundary lines"), QObject::tr("None")}, QObject::tr("Choose hierarchy guides, boundary lines, both, or neither."), 0, 0, {3, 2, 1, 0});
         auto* guideShapeCombo = addChoice(QObject::tr("Guide shape"), QString::fromLatin1(Settings::keys::guideTransition), {QObject::tr("Smooth curve"), QObject::tr("Angled"), QObject::tr("Disconnected")}, QObject::tr("Choose the shape connecting main separators and sub-separators."), 0, 2, {2, 1, 0});
         auto* adjacentCombo = addChoice(QObject::tr("Adjacent boundaries"), QString::fromLatin1(Settings::keys::adjacentBoundary), {QObject::tr("Adaptive"), QObject::tr("Full"), QObject::tr("Medium"), QObject::tr("Short"), QObject::tr("None")}, QObject::tr("Choose the length of boundary lines between adjacent sub-separators when Combined guides are active."), 0, 4, {4, 3, 2, 1, 0}, true);
         // Coalesce conditional visibility changes (including reset) into one fit.
-        auto* resizeTimer = new QTimer(popup);
-        resizeTimer->setSingleShot(true);
+        auto* resizeTimer = sidebar->refit;
         std::vector<QWidget*> conditionalRows;
         const QColor muted = QColor::fromRgbF(
             foreground.redF() * 0.75 + surface.redF() * 0.25,
@@ -777,6 +809,12 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             });
             return row;
         };
+        auto* guideColorCombo=addChoice(QObject::tr("Guide color"),QString::fromLatin1(Settings::keys::guideColor),
+            {QObject::tr("Automatic"),QObject::tr("White"),QObject::tr("Black")},
+            QObject::tr("Use the current theme or choose a fixed guide color."));
+        addChoice(QObject::tr("Main separator marker"),QString::fromLatin1(Settings::keys::mainIdentifier),
+            {QObject::tr("Standard"),QObject::tr("Double chevron"),QObject::tr("Horizontal cap"),QObject::tr("Combined")},
+            QObject::tr("Choose how to distinguish main separators from nested groups."));
         form = fadeColumn;
         auto* mainFadeCombo = addChoice(QObject::tr("Main Guide Fade Length"), QString::fromLatin1(Settings::keys::mainFadeLength), {QObject::tr("Unlimited"), QObject::tr("200 px"), QObject::tr("150 px"), QObject::tr("100 px"), QObject::tr("75 px"), QObject::tr("50 px"), QObject::tr("25 px"), QObject::tr("Off")}, QObject::tr("Choose how far the main separator guide fades. Unlimited uses the available range; Off disables the fade."), 1, 5, {5, 7, 6, 4, 3, 2, 1, 8}, true);
         auto* mainRangeRow = addFadeRange(mainFadeCombo, QString::fromLatin1(Settings::keys::mainFadeRange));
@@ -793,6 +831,7 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
         indent->setRange(0, 24);
         indent->setTracking(false);
         const QString indentKey = QString::fromLatin1(Settings::keys::subIndentation);
+        indent->setProperty("essentialsSettingKey", indentKey);
         const auto indentStored = organizer->pluginSetting(Plugin::NAME, indentKey);
         indent->setValue(indentStored.isValid() ? std::clamp(indentStored.toInt(), 0, 24) : 12);
         auto* indentValue = new QLabel(QString::number(indent->value()) + QStringLiteral(" px"), indentRow);
@@ -821,12 +860,119 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             indentValue->setText(QString::number(value) + QStringLiteral(" px"));
             organizer->setPluginSetting(Plugin::NAME, indentKey, QVariant(value));
         });
+        // The profile switch and the admission preference are independent.
+        // Lowering the preference preserves the existing branch depths.
+        FadeRangeSlider* depthSlider = nullptr;
+        QLabel* depthCaption = nullptr;
+        QWidget* depthRow = nullptr;
+        QComboBox* subMode = nullptr;
+        {
+            auto* modeColumn = new QVBoxLayout;
+            modeColumn->setContentsMargins(0, 0, 0, 0);
+            modeColumn->setSpacing(4);
+            auto* modeCaption = new QLabel(QObject::tr("Sub-separators (this profile)"), panel);
+            subMode = new QComboBox(panel);
+            subMode->addItems({QObject::tr("Enabled"), QObject::tr("Disabled")});
+            subMode->setEnabled(true);
+            subMode->setCurrentIndex(Settings::instance().subSeparatorsEnabled() ? 0 : 1);
+            subMode->setToolTip(QObject::tr("Disable to show native separators in this profile. Enabling restores compatible groups around your edits. Changing mode clears Undo and Redo."));
+            modeCaption->setBuddy(subMode);
+            subMode->setAccessibleName(modeCaption->text());
+            subMode->setProperty("essentialsSearchTerms",QObject::tr("sub separators subseparators suspension"));
+            modeColumn->addWidget(modeCaption);
+            modeColumn->addWidget(subMode);
+            sections->addLayout(modeColumn, 0, 0, Qt::AlignTop);
+            auto* depthColumn = new QVBoxLayout;
+            depthColumn->setContentsMargins(0, 0, 0, 0);
+            depthColumn->setSpacing(4);
+            depthCaption = new QLabel(QObject::tr("Maximum sub-separator depth"), panel);
+            depthCaption->setWordWrap(true);
+            depthColumn->addWidget(depthCaption);
+            depthRow = new QWidget(panel);
+            auto* depthLayout = new QHBoxLayout(depthRow);
+            depthLayout->setContentsMargins(0, 0, 0, 0);
+            depthLayout->setSpacing(5);
+            auto* scaleColumn = new QVBoxLayout;
+            scaleColumn->setContentsMargins(0, 0, 0, 0);
+            scaleColumn->setSpacing(0);
+            depthSlider = new FadeRangeSlider(surface, foreground, depthRow);
+            depthSlider->setRange(1, static_cast<int>(Hierarchy::liveDepth));
+            depthSlider->setSingleStep(1);
+            depthSlider->setPageStep(1);
+            depthSlider->setTracking(false);
+            depthSlider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            depthSlider->setFixedHeight(std::max(depthSlider->minimumSizeHint().height(), depthSlider->sizeHint().height() - 3));
+            const QString depthKey = QString::fromLatin1(Settings::keys::maximumNestingDepth);
+            depthSlider->setProperty("essentialsSettingKey", depthKey);
+            depthSlider->setValue(Settings::instance().maximumNestingDepth());
+            auto* depthScale = new DepthScale(depthSlider, muted, depthRow);
+            depthScale->setFont(compactFont(depthScale->font()));
+            depthScale->setFixedHeight(depthScale->fontMetrics().height());
+            auto* depthValue = new QLabel(QString::number(depthSlider->value()), depthRow);
+            styleSubordinateLabel(depthValue);
+            depthValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            depthValue->setMinimumWidth(depthValue->fontMetrics().horizontalAdvance(QStringLiteral("5")));
+            const auto depthTip = QObject::tr("Maximum depth for new nesting (1–5). Main separators are depth 0. Lowering this limit preserves existing deeper branches. Detach or move them without increasing their depth; Undo/Redo can restore previous depths.");
+            depthCaption->setBuddy(depthSlider);
+            depthSlider->setProperty("essentialsSearchTerms",QObject::tr("nesting cap layers limit"));
+            depthSlider->setAccessibleName(depthCaption->text());
+            depthCaption->setToolTip(depthTip);
+            depthRow->setToolTip(depthTip);
+            depthSlider->setToolTip(depthTip);
+            depthValue->setToolTip(depthTip);
+            scaleColumn->addWidget(depthSlider);
+            scaleColumn->addWidget(depthScale);
+            depthLayout->addLayout(scaleColumn, 1);
+            depthLayout->addWidget(depthValue, 0, Qt::AlignTop);
+            depthColumn->addWidget(depthRow);
+            sections->addLayout(depthColumn, 0, 1, Qt::AlignTop);
+            const auto updateDepthLabel = [depthValue](int n) { depthValue->setText(QString::number(n)); };
+            QObject::connect(depthSlider, &QSlider::sliderMoved, depthValue, updateDepthLabel);
+            QObject::connect(depthSlider, &QSlider::valueChanged, depthRow, [organizer, depthKey, updateDepthLabel](int n) {
+                updateDepthLabel(n);
+                if (organizer->pluginSetting(Plugin::NAME, depthKey) != QVariant(n))
+                    organizer->setPluginSetting(Plugin::NAME, depthKey, QVariant(n));
+            });
+        }
+        auto* advancedPage=sidebar->pages[QuickPages::Advanced];
+        auto* advancedLayout=sidebar->columns[QuickPages::Advanced];
+        auto* itemCounts=new QCheckBox(QObject::tr("Show separator item counts"),advancedPage);
+        const auto itemCountKey=QString::fromLatin1(Settings::keys::alwaysShowSize);
+        itemCounts->setProperty("essentialsSettingKey",itemCountKey);
+        itemCounts->setChecked(organizer->pluginSetting(Plugin::NAME,itemCountKey).toBool());
+        const auto countTip=QObject::tr("Show the number of direct children beside each name. Each nested separator counts as one item. Empty separators show no count.");
+        itemCounts->setToolTip(countTip);
+        advancedLayout->addWidget(itemCounts);
+        auto* countInfo=new QLabel(countTip,advancedPage);
+        countInfo->setWordWrap(true);
+        countInfo->setContentsMargins(20,0,0,0);
+        styleSubordinateLabel(countInfo);
+        advancedLayout->addWidget(countInfo);
+        advancedLayout->addSpacing(5);
+        QObject::connect(itemCounts,&QCheckBox::toggled,itemCounts,[organizer,itemCountKey](bool checkedFlag){
+            organizer->setPluginSetting(Plugin::NAME,itemCountKey,QVariant(checkedFlag));
+        });
+        addDivider(advancedLayout);
+        auto* profileLabel=new QLabel(advancedPage);
+        profileLabel->setTextFormat(Qt::PlainText);
+        profileLabel->setWordWrap(true);
+        profileLabel->setText(QObject::tr("Profile · %1").arg(QDir(organizer->profilePath()).dirName()));
+        advancedLayout->addWidget(profileLabel);
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+        auto* buildLabel=new QLabel(QObject::tr("Diagnostic build · Hierarchy checks active when sub-separators are enabled."),advancedPage);
+#else
+        auto* buildLabel=new QLabel(QObject::tr("Normal build · Hierarchy checks active when sub-separators are enabled."),advancedPage);
+#endif
+        styleSubordinateLabel(buildLabel);
+        buildLabel->setWordWrap(true);
+        advancedLayout->addWidget(buildLabel);
         const QColor inactive = QColor::fromRgbF(
             foreground.redF() * 0.42 + surface.redF() * 0.58,
             foreground.greenF() * 0.42 + surface.greenF() * 0.58,
             foreground.blueF() * 0.42 + surface.blueF() * 0.58);
         // The popup sets an explicit foreground for labels, so use an explicit
         // inactive color as well. All changes stay within this HUD.
+        auto* recoverOrder=new QPushButton(QObject::tr("Check restored hierarchy"),panel);
         const auto updateAvailability = [=]() {
             const auto availability = quickGuideAvailability(guideModeCombo->currentData().toInt(), adjacentCombo->currentData().toInt());
             const auto setLabel = [=](QLabel* label, bool enabled, const QColor& activeColor) {
@@ -849,70 +995,106 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             setChoice(mainFadeCombo, availability.hierarchy);
             setChoice(hierarchyFadeCombo, availability.hierarchy);
             setChoice(thicknessCombo, availability.anyGuides);
+            setChoice(guideColorCombo, availability.anyGuides);
             setRow(adaptiveRow, availability.adaptive);
             setRow(mainRangeRow, availability.hierarchy && mainFadeCombo->currentData().toInt() == 5);
             setRow(hierarchyRangeRow, availability.hierarchy && hierarchyFadeCombo->currentData().toInt() == 5);
+            const bool hierarchyEnabled = Settings::instance().subSeparatorsEnabled();
+            setChoice(directNestingCombo, hierarchyEnabled);
+            if (depthCaption && depthRow) {
+                setLabel(depthCaption, hierarchyEnabled, foreground);
+                setRow(depthRow, hierarchyEnabled);
+            }
+            if (subMode) {
+                const QSignalBlocker blocker(subMode);
+                subMode->setCurrentIndex(hierarchyEnabled ? 0 : 1);
+            }
         };
+        const auto updateNotice=[=]() {
+            const int notice=Plugin::hierarchyNotice(false);
+            recoverOrder->setVisible(notice!=0);
+            recoverOrder->setText(notice==1 ? QObject::tr("Review matching hierarchy…") :
+                                            QObject::tr("Hierarchy needs attention…"));
+            const auto tip=notice==1 ?
+                QObject::tr("Preview the previous hierarchy for this exact order. Nothing changes until you confirm.") :
+                QObject::tr("Read why this profile cannot be safely restored.");
+            recoverOrder->setProperty("essentialsHoverDescription",tip);
+            resizeTimer->start(0);
+        };
+        updateNotice();
+        if (subMode) QObject::connect(subMode, &QComboBox::currentIndexChanged, panel,
+            [subMode, updateAvailability,updateNotice,sidebar](int index) {
+                const QPointer<QComboBox> guard(subMode);
+                Plugin::setSubSeparatorsEnabled(index == 0);
+                if (guard) {sidebar->disarm();updateAvailability();updateNotice();}
+            });
         for (auto* combo : {guideModeCombo, adjacentCombo, mainFadeCombo, hierarchyFadeCombo})
             QObject::connect(combo, &QComboBox::currentIndexChanged, panel, updateAvailability);
         updateAvailability();
-        const auto applyPreset = [panel, organizer, indent, indentValue, indentKey, reset, updateAvailability](int preset) {
-            reset->setProperty("confirmReset", false);
-            reset->setText(QStringLiteral("↺"));
-            const auto values = quickPresetValues(preset);
-            const std::map<QString, int> defaults = {
-                {QString::fromLatin1(Settings::keys::dragDropBehavior), 1},
-                {QString::fromLatin1(Settings::keys::detachmentOrdering), 1},
-                {QString::fromLatin1(Settings::keys::separatorOwnership), values.ownership},
-                {QString::fromLatin1(Settings::keys::directSeparatorNesting), values.directNesting},
-                {QString::fromLatin1(Settings::keys::visualGuides), values.guideMode},
-                {QString::fromLatin1(Settings::keys::mainIdentifier), values.identifier},
-                {QString::fromLatin1(Settings::keys::guideTransition), 2},
-                {QString::fromLatin1(Settings::keys::adjacentBoundary), 4},
-                {QString::fromLatin1(Settings::keys::mainFadeLength), 5},
-                {QString::fromLatin1(Settings::keys::adaptiveTransition), 1},
+        // A page reset cannot toggle a profile mode or write another page's keys.
+        // Presets still apply to Visual and Organization together.
+        const auto applyPreset = [panel, organizer, indent, indentValue, indentKey, depthSlider, sidebar, updateAvailability](int preset,int scope) {
+            sidebar->disarm();
+            const bool visuals=scope<0 || scope==QuickPages::Visual;
+            const bool organization=scope<0 || scope==QuickPages::Organization;
+            const auto values=quickPresetValues(preset);
+            std::map<QString,int> defaults;
+            if (organization) {
+                defaults.insert({
+                    {QString::fromLatin1(Settings::keys::dragDropBehavior),1},
+                    {QString::fromLatin1(Settings::keys::detachmentOrdering),1},
+                    {QString::fromLatin1(Settings::keys::separatorOwnership),values.ownership},
+                    {QString::fromLatin1(Settings::keys::directSeparatorNesting),values.directNesting}
+                });
+            }
+            if (visuals) {
+                defaults.insert({
+                    {QString::fromLatin1(Settings::keys::visualGuides),values.guideMode},
+                    {QString::fromLatin1(Settings::keys::mainIdentifier),values.identifier},
+                    {QString::fromLatin1(Settings::keys::guideTransition),2},
+                    {QString::fromLatin1(Settings::keys::adjacentBoundary),4},
+                    {QString::fromLatin1(Settings::keys::mainFadeLength),5},
+                    {QString::fromLatin1(Settings::keys::adaptiveTransition),1},
 #if MO2_ESSENTIALS_EXPERIMENTAL_DRAG_COLOR
-                {QString::fromLatin1(Settings::keys::dragColorTransition), 0},
+                    {QString::fromLatin1(Settings::keys::dragColorTransition),0},
 #endif
-                {QString::fromLatin1(Settings::keys::hierarchyFadeLength), 5},
-                {QString::fromLatin1(Settings::keys::guideThickness), 1},
-                {QString::fromLatin1(Settings::keys::mainFadeRange), 40},
-                {QString::fromLatin1(Settings::keys::hierarchyFadeRange), 40},
-                {indentKey, 12}
-            };
+                    {QString::fromLatin1(Settings::keys::hierarchyFadeLength),5},
+                    {QString::fromLatin1(Settings::keys::guideThickness),1},
+                    {QString::fromLatin1(Settings::keys::mainFadeRange),40},
+                    {QString::fromLatin1(Settings::keys::hierarchyFadeRange),40},
+                    {indentKey,12}
+                });
+                if (preset==0) defaults.emplace(QString::fromLatin1(Settings::keys::guideColor),0);
+            }
             for (auto* combo : panel->findChildren<QComboBox*>()) {
                 const auto key = combo->property("essentialsSettingKey").toString();
                 const auto it = defaults.find(key);
-                if (it == defaults.end()) continue;
-                combo->setCurrentIndex(combo->findData(it->second));
+                if (it!=defaults.end()) combo->setCurrentIndex(combo->findData(it->second));
             }
-            for (auto* slider : panel->findChildren<QSlider*>())
-                if (slider->property("essentialsFadeRangeKey").isValid()) slider->setValue(40);
-            { const QSignalBlocker blocker(indent); indent->setValue(12); }
-            indentValue->setText(QStringLiteral("12 px"));
+            if (visuals) {
+                for (auto* slider : panel->findChildren<QSlider*>())
+                    if (slider->property("essentialsFadeRangeKey").isValid()) slider->setValue(40);
+                const QSignalBlocker blocker(indent);
+                indent->setValue(12);
+                indentValue->setText(QStringLiteral("12 px"));
+            }
             for (const auto& [key, value] : defaults)
                 if (organizer->pluginSetting(Plugin::NAME, key) != QVariant(value))
                     organizer->setPluginSetting(Plugin::NAME, key, QVariant(value));
+            if (organization && preset==0 && depthSlider) depthSlider->setValue(1);
             updateAvailability();
-            MO2_TRACE(QStringLiteral("HUD preset applied=%1").arg(preset));
+            sidebar->refit->start(0);
+            MO2_TRACE(QStringLiteral("HUD preset applied=%1 scope=%2").arg(preset).arg(scope));
         };
-        QObject::connect(reset, &QToolButton::clicked, panel, [reset, applyPreset]() {
-            if (!reset->property("confirmReset").toBool()) {
-                reset->setProperty("confirmReset", true);
-                reset->setText(QObject::tr("Confirm reset"));
-                return;
-            }
-            applyPreset(0);
-        });
         addDivider(outer);
-        auto* presetRow = new QGridLayout;
+        auto* presetRow = new QHBoxLayout;
         presetRow->setContentsMargins(0, 0, 0, 0);
-        presetRow->setColumnStretch(0, 1);
-        presetRow->setColumnStretch(1, 1);
-        presetRow->setColumnStretch(2, 1);
+        presetRow->setSpacing(8);
+        auto* defaultsButton=new QPushButton(QObject::tr("Defaults"),panel);
+        defaultsButton->setToolTip(QObject::tr("Restore Visual Layout and Organization defaults, including the depth limit. Keeps profile mode and shortcuts. Click twice to confirm."));
         auto* vanillaPreset = new QPushButton(QObject::tr("Vanilla+"), panel);
         auto* essentialsPreset = new QPushButton(QObject::tr("MO2 Essentials"), panel);
-        for (auto* presetButton : {vanillaPreset, essentialsPreset}) {
+        for (auto* presetButton : {defaultsButton, vanillaPreset, essentialsPreset}) {
             presetButton->setFont(compactFont(presetButton->font()));
             presetButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
             presetButton->setAutoDefault(false);
@@ -922,17 +1104,55 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
         essentialsPreset->setToolTip(QObject::tr("Apply the author's preferred visual guides and automatic adoption. Direct separator nesting remains disabled; custom shortcuts are kept."));
         auto* presetCaption = new QLabel(QObject::tr("Presets"), panel);
         styleSubordinateLabel(presetCaption);
-        presetCaption->setAlignment(Qt::AlignCenter);
-        // Equal side widths keep the label centered despite unequal button text.
-        const int presetSideWidth = std::max(vanillaPreset->sizeHint().width(), essentialsPreset->sizeHint().width());
-        presetRow->setColumnMinimumWidth(0, presetSideWidth);
-        presetRow->setColumnMinimumWidth(2, presetSideWidth);
-        presetRow->addWidget(vanillaPreset, 0, 0, Qt::AlignLeft);
-        presetRow->addWidget(presetCaption, 0, 1, Qt::AlignHCenter);
-        presetRow->addWidget(essentialsPreset, 0, 2, Qt::AlignRight);
+        presetRow->addWidget(presetCaption);
+        presetRow->addStretch(1);
+        presetRow->addWidget(defaultsButton);
+        presetRow->addWidget(vanillaPreset);
+        presetRow->addWidget(essentialsPreset);
+        recoverOrder->setAutoDefault(false);
+
+        QObject::connect(recoverOrder,&QPushButton::clicked,popup,[popup]() {
+            QTimer::singleShot(0,QCoreApplication::instance(),[](){ Plugin::checkRestoredHierarchy(); });
+            popup->close();
+        });
+        outer->addWidget(recoverOrder);
         outer->addLayout(presetRow);
-        QObject::connect(vanillaPreset, &QPushButton::clicked, panel, [applyPreset]() { applyPreset(1); });
-        QObject::connect(essentialsPreset, &QPushButton::clicked, panel, [applyPreset]() { applyPreset(2); });
+        auto* defaultsTimer=new QTimer(panel);
+        defaultsTimer->setSingleShot(true);
+        const auto disarmDefaults=[defaultsButton,defaultsTimer]() {
+            defaultsTimer->stop();
+            defaultsButton->setText(QObject::tr("Defaults"));
+        };
+        const QuickReset singleReset([sidebar,disarmDefaults]() {
+            sidebar->disarm();
+            disarmDefaults();
+        });
+        singleReset.installPreferences(sidebar->body);
+        const auto resetKeys=buildQuickKeys(sidebar->pages[QuickPages::Keys],
+            sidebar->columns[QuickPages::Keys],organizer,singleReset);
+        QObject::connect(reset, &QToolButton::clicked, panel, [=]() {
+            if (!sidebar->confirmed()) return;
+            const int activePage=sidebar->current();
+            if (activePage==QuickPages::Keys) resetKeys();
+            else if (activePage==QuickPages::Advanced) itemCounts->setChecked(false);
+            else applyPreset(0,activePage);
+        });
+        QObject::connect(defaultsTimer,&QTimer::timeout,panel,disarmDefaults);
+        QObject::connect(reset,&QToolButton::clicked,panel,disarmDefaults);
+        for (auto* tab:sidebar->tabs) QObject::connect(tab,&QPushButton::clicked,panel,disarmDefaults);
+        QObject::connect(sidebar->search,&QLineEdit::textChanged,panel,disarmDefaults);
+        QObject::connect(defaultsButton,&QPushButton::clicked,panel,[=]() {
+            sidebar->disarm();
+            if (!defaultsTimer->isActive()) {
+                defaultsButton->setText(QObject::tr("Confirm"));
+                defaultsTimer->start(5000);
+                return;
+            }
+            disarmDefaults();
+            applyPreset(0,-1);
+        });
+        QObject::connect(vanillaPreset,&QPushButton::clicked,panel,[=](){ disarmDefaults();applyPreset(1,-1); });
+        QObject::connect(essentialsPreset,&QPushButton::clicked,panel,[=](){ disarmDefaults();applyPreset(2,-1); });
         action->setDefaultWidget(panel);
         popup->addAction(action);
         QObject::connect(popup, &QMenu::aboutToHide, button, [button, popup]() {
@@ -945,52 +1165,68 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
         });
         popup->ensurePolished();
         panel->ensurePolished();
-        // Measure the fully populated layout without writing any setting or
-        // changing a combo selection. Explicit visibility, not isVisible(), is
-        // needed because the popup has not yet been shown.
+        // Size to all control labels once, including currently hidden subordinate
+        // rows. Only the active page determines height. The scroll viewport
+        // provides an escape hatch for narrow screens and large system fonts.
         std::vector<bool> wasHidden;
-        wasHidden.reserve(conditionalRows.size());
-        for (auto* row : conditionalRows) {
+        for (auto* row:conditionalRows) {
             wasHidden.push_back(row->isHidden());
             row->show();
         }
-        const auto invalidateLayout = [outer, sections, guideColumn, fadeColumn,
-                                       placementColumn, orderingColumn, ownershipColumn, nestingColumn]() {
-            for (auto* column : {guideColumn, fadeColumn, placementColumn, orderingColumn, ownershipColumn, nestingColumn})
-                column->invalidate();
-            sections->invalidate();
-            outer->invalidate();
+        const int columnWidth=std::max({guideColumn->sizeHint().width(),
+            fadeColumn->sizeHint().width(),placementColumn->sizeHint().width(),
+            orderingColumn->sizeHint().width(),ownershipColumn->sizeHint().width(),
+            nestingColumn->sizeHint().width(),panel->fontMetrics().horizontalAdvance(QStringLiteral("Sub-separator indentation   "))});
+        for (auto* grid:{sections,visualGrid}) {
+            grid->setColumnMinimumWidth(0,columnWidth);
+            grid->setColumnMinimumWidth(1,columnWidth);
+        }
+        int pageWidth=columnWidth*2+22;
+        for (auto* col:sidebar->columns) {
+            col->invalidate();
+            pageWidth=std::max(pageWidth,col->minimumSize().width());
+        }
+        for (size_t i=0;i<conditionalRows.size();++i) conditionalRows[i]->setVisible(!wasHidden[i]);
+        sidebar->finish();
+        const auto screenBounds=[button](){
+            auto* screen=QGuiApplication::screenAt(button->mapToGlobal(button->rect().center()));
+            return (screen ? screen : button->screen())->availableGeometry();
         };
-        invalidateLayout();
-        const int columnWidth = std::max({guideColumn->sizeHint().width(),
-                                          fadeColumn->sizeHint().width(),
-                                          placementColumn->sizeHint().width(),
-                                          orderingColumn->sizeHint().width(),
-                                          ownershipColumn->sizeHint().width(),
-                                          nestingColumn->sizeHint().width()});
-        sections->setColumnMinimumWidth(0, columnWidth);
-        sections->setColumnMinimumWidth(1, columnWidth);
-        invalidateLayout();
-        const int panelWidth = std::max(outer->minimumSize().width(), outer->sizeHint().width());
-        // Keep both column widths stable; measure height for the actual width
-        // so wrapped labels (including translated text) are accounted for.
-        const auto fitPanel = [panel, outer, panelWidth, invalidateLayout]() {
-            invalidateLayout();
-            const int preferredHeight = outer->hasHeightForWidth()
-                ? outer->heightForWidth(panelWidth) : outer->sizeHint().height();
-            const int height = std::max(outer->minimumSize().height(),
-                                        preferredHeight >= 0 ? preferredHeight : outer->sizeHint().height());
-            panel->setFixedSize(panelWidth, height);
+        const int bodyWidth=sidebar->railWidth()+pageWidth;
+        const auto fitPanel=[panel,outer,sidebar,bodyWidth,screenBounds](QSize decoration) {
+            const auto available=screenBounds().size()-decoration-QSize(12,12);
+            const auto margins=outer->contentsMargins();
+            const int horizontal=margins.left()+margins.right();
+            int fixedHeight=margins.top()+margins.bottom();
+            int fixedWidth=0;
+            auto* contentLayout=sidebar->body->layout();
+            contentLayout->invalidate();
+            for (int i=0;i<outer->count();++i) {
+                auto* item=outer->itemAt(i);
+                if (item->isEmpty() || item->widget()==sidebar->area) continue;
+                fixedWidth=std::max(fixedWidth,item->minimumSize().width());
+                fixedHeight+=item->sizeHint().height()+outer->spacing();
+            }
+            const int desiredWidth=std::max({bodyWidth,contentLayout->minimumSize().width(),fixedWidth});
+            const int preferred=contentLayout->hasHeightForWidth() ?
+                contentLayout->heightForWidth(desiredWidth) : contentLayout->sizeHint().height();
+            const int desiredHeight=std::max(contentLayout->minimumSize().height(),preferred);
+            sidebar->body->setMinimumSize(desiredWidth,desiredHeight);
+            const int scrollExtent=sidebar->area->style()->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,sidebar->area);
+            const int extraHeight=desiredWidth+horizontal>available.width() ? scrollExtent : 0;
+            const int extraWidth=desiredHeight+fixedHeight+extraHeight>available.height() ? scrollExtent : 0;
+            const int width=std::min(available.width(),desiredWidth+horizontal+extraWidth);
+            const int height=std::min(available.height(),desiredHeight+fixedHeight+extraHeight);
+            panel->setFixedSize(width,height);
+            outer->invalidate();
             outer->activate();
             panel->updateGeometry();
         };
-        fitPanel();
+        fitPanel(QSize(20,20));
         action->changed();
-        const QSize fullMenuHint = popup->sizeHint();
-        const QSize chrome(std::max(0, fullMenuHint.width() - panel->width()),
-                           std::max(0, fullMenuHint.height() - panel->height()));
-        for (size_t i = 0; i < conditionalRows.size(); ++i)
-            conditionalRows[i]->setVisible(!wasHidden[i]);
+        const QSize fullMenuHint=popup->sizeHint();
+        const QSize chrome(std::max(0,fullMenuHint.width()-panel->width()),
+                           std::max(0,fullMenuHint.height()-panel->height()));
         const auto popupPosition = [button](const QSize& size) {
             QPoint point = button->mapToGlobal(QPoint(button->width() - size.width(), button->height() + 2));
             if (auto* screen = QGuiApplication::screenAt(button->mapToGlobal(button->rect().center()))) {
@@ -1003,7 +1239,7 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             return point;
         };
         const auto fitPopup = [popup, panel, action, chrome, fitPanel, popupPosition]() {
-            fitPanel();
+            fitPanel(chrome);
             // Invalidate the menu's QWidgetAction rect before setting its size.
             // Never derive the next width from the current conditional state.
             action->changed();
@@ -1013,8 +1249,8 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
             (void)popup->sizeHint();
             if (popup->isVisible()) popup->move(popupPosition(size));
         };
-        QObject::connect(resizeTimer, &QTimer::timeout, popup, [popup, fitPopup]() {
-            if (popup->isVisible()) fitPopup();
+        QObject::connect(resizeTimer, &QTimer::timeout, popup, [popup, fitPopup,sidebar]() {
+            if (popup->isVisible()) {fitPopup();sidebar->scrollToResult();}
         });
         // Apply the persisted visibility state before the very first popup.
         resizeTimer->stop();
@@ -1029,7 +1265,8 @@ void installQuickSettings(QWidget* window, MOBase::IOrganizer* organizer) {
 
 class HistoryMenuButton final : public QPushButton {
 public:
-    HistoryMenuButton(const QString& text, QWidget* parent) : QPushButton(text, parent) {
+    HistoryMenuButton(const QString& text, QWidget* parent, QMenu* menu)
+        : QPushButton(text, parent), m_menu(menu) {
         m_hoverTimer.setInterval(40);
         connect(&m_hoverTimer, &QTimer::timeout, this, [this]() { refreshHover(); });
     }
@@ -1039,20 +1276,49 @@ protected:
     void enterEvent(QEnterEvent* event) override { QPushButton::enterEvent(event); refreshHover(); }
     void leaveEvent(QEvent* event) override { QPushButton::leaveEvent(event); refreshHover(); }
     void showEvent(QShowEvent* event) override { QPushButton::showEvent(event); refreshHover(); m_hoverTimer.start(); }
-    void hideEvent(QHideEvent* event) override { m_hoverTimer.stop(); m_hover = false; QPushButton::hideEvent(event); }
+    void hideEvent(QHideEvent* event) override { m_hoverTimer.stop(); m_hover = false; m_pointerInside = false; QPushButton::hideEvent(event); }
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         const bool selected = isEnabled() && m_hover;
-        if (selected) painter.fillRect(rect(), palette().brush(QPalette::Midlight));
+        if (selected && m_menu) {
+            // Draw only the native hovered item's background using the
+            // actual QMenu as style context, including theme stylesheets.
+            // Keep the existing centered label and all history semantics.
+            QStyleOptionMenuItem option;
+            option.initFrom(m_menu.data());
+            option.rect = rect();
+            option.menuRect = rect();
+            option.menuItemType = QStyleOptionMenuItem::Normal;
+            option.checkType = QStyleOptionMenuItem::NotCheckable;
+            option.state.setFlag(QStyle::State_Selected, true);
+            option.state.setFlag(QStyle::State_MouseOver, true);
+            option.state.setFlag(QStyle::State_Enabled, true);
+            option.text.clear();
+            m_menu->style()->drawControl(QStyle::CE_MenuItem, &option, &painter, m_menu.data());
+        }
         style()->drawItemText(&painter, rect(), Qt::AlignCenter, palette(), isEnabled(), text(),
             QPalette::WindowText);
     }
 private:
     void refreshHover() {
-        const bool hovered = isVisible() && isEnabled() && rect().contains(mapFromGlobal(QCursor::pos()));
+        const auto pointer = QCursor::pos();
+        auto* popup = QApplication::activePopupWidget();
+        const bool inside = isVisible() && m_menu && m_menu->isVisible() &&
+            (!popup || popup == m_menu.data()) && rect().contains(mapFromGlobal(pointer));
+        // A QWidgetAction does not always clear the preceding native menu
+        // highlight. Only clear on pointer arrival/movement, so polling
+        // cannot undo keyboard navigation while the pointer is stationary.
+        if (inside && (!m_pointerInside || pointer != m_lastPointer) && m_menu->activeAction())
+            m_menu->setActiveAction(nullptr);
+        m_pointerInside = inside;
+        m_lastPointer = pointer;
+        const bool hovered = inside && isEnabled() && !m_menu->activeAction();
         if (hovered != m_hover) { m_hover = hovered; update(); }
     }
+    QPointer<QMenu> m_menu;
     QTimer m_hoverTimer;
+    QPoint m_lastPointer;
+    bool m_pointerInside = false;
     bool m_hover = false;
 };
 }
@@ -1060,6 +1326,7 @@ private:
 
 bool Plugin::init(MOBase::IOrganizer* organizer) {
     MO2_TRACE(QStringLiteral("SESSION revision=%1 mode=Diagnostic").arg(QStringLiteral(MO2_ESSENTIALS_REVISION)));
+    MO2_TRACE(QStringLiteral("live hierarchy depth=%1").arg(static_cast<qulonglong>(Hierarchy::liveDepth)));
 	if (!organizer || organizer->appVersion() != MOBase::VersionInfo{2, 5, 2})
 		return false;
 	// MO2 has registered the new name before init(). Import preferences
@@ -1071,11 +1338,36 @@ bool Plugin::init(MOBase::IOrganizer* organizer) {
     s_instance = this;
 	s_dropPosition = {-1, 0};
 	m_settings = &Settings::init(*organizer);
+    // Check after changes settle. Only Diagnostic runs a recurring disk poll.
+    m_noticeTimer=new QTimer(this);
+    m_noticeTimer->setSingleShot(true);
+    m_noticeTimer->setInterval(650);
+    connect(m_noticeTimer,&QTimer::timeout,this,[](){ Plugin::hierarchyNotice(true); });
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+    traceIntegrityDisk(organizer->profilePath(), QStringLiteral("init"));
+    auto* integrityTimer = new QTimer(this);
+    connect(integrityTimer, &QTimer::timeout, this, [organizer, previous = QString()]() mutable {
+        const auto current = organizer->profilePath();
+        if (!previous.isEmpty() && previous != current)
+            traceIntegrityDisk(previous, QStringLiteral("departed"));
+        traceIntegrityDisk(current, QStringLiteral("poll"), false);
+        previous = current;
+    });
+    integrityTimer->start(750);
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [organizer]() {
+        traceIntegrityDisk(organizer->profilePath(), QStringLiteral("quit"));
+        traceWatchFiles(QStringLiteral("watch-quit"));
+    });
+#endif
     organizer->onProfileChanged([this](auto*, auto*) {
         ++m_selectionEpoch;
         MO2_TRACE(QStringLiteral("PROFILE changed"));
-        m_undo.clear();
-        m_redo.clear();
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+        traceIntegrityDisk(m_settings->m_organizer.profilePath(), QStringLiteral("profile-change"));
+        traceWatchFiles(QStringLiteral("watch-profile-change"));
+#endif
+        scheduleHierarchyCheck();
+        clearMovementHistory();
         m_detachState = {};
         s_dropPosition = {-1, 0};
         QTimer::singleShot(0, this, [this]() {
@@ -1095,6 +1387,11 @@ bool Plugin::init(MOBase::IOrganizer* organizer) {
         m_settings->traceCurrentSettings();
 #endif
         installQuickSettings(window, organizer);
+        connect(window,&QObject::destroyed,this,[this]() {
+            m_noticeTimer->stop();
+            m_modListView=nullptr;
+        });
+        scheduleHierarchyCheck();
 		m_modListView = static_cast<ModListView*>(window->findChild<QTreeView*>("modList"));
 		takeOverConnections();
 		if (m_settings->pluginState()) {
@@ -1102,7 +1399,7 @@ bool Plugin::init(MOBase::IOrganizer* organizer) {
 		}
 
 		m_settings->onSettingChanged([this](auto key, auto, auto) {
-			if (m_settings->pluginState() && (key == Settings::keys::visualGuides || key == Settings::keys::guideColor ||
+			if (m_settings->pluginState() && (key == Settings::keys::alwaysShowSize || key == Settings::keys::visualGuides || key == Settings::keys::guideColor ||
                 key == Settings::keys::guideThickness || key == Settings::keys::mainFade ||
                 key == Settings::keys::mainFadeLength || key == Settings::keys::mainIdentifier ||
                 key == Settings::keys::subIndentation || key == Settings::keys::guideTransition ||
@@ -1129,7 +1426,7 @@ bool Plugin::init(MOBase::IOrganizer* organizer) {
 
 QString Plugin::name() const { return NAME; }
 
-QString Plugin::author() const { return "goldghoti"; }
+QString Plugin::author() const { return "Riacs (Original: goldghoti)"; }
 
 QString Plugin::description() const { return tr("Extend Mod Organizer 2 with sub-separators, group organization, Undo/Redo, customizable hierarchy guides and Quick Settings."); }
 
@@ -1170,10 +1467,282 @@ void Plugin::installHook() {
 	}
 }
 
+
+// Native MO2 disables its main window during DirectoryRefresher progress.
+// Wait for the actual refresh completion, not an arbitrary focus delay.
+// The observer exists only for one successful creation or installation.
+namespace {
+class CreatedItemFocus final : public QObject {
+public:
+    CreatedItemFocus(ModListView& view, std::function<bool()> valid,
+                          std::function<void()> restore, QObject* owner,
+                          bool refreshAlreadyComplete = false, bool waitForMainActivation = false)
+        : QObject(owner), m_view(&view), m_valid(std::move(valid)),
+          m_restore(std::move(restore)), m_waitForMainActivation(waitForMainActivation) {
+        m_ready.setSingleShot(true);
+        m_ready.setInterval(0);
+        m_expiry.setSingleShot(true);
+        // Cleanup only: this timer never changes selection or focus.
+        m_expiry.setInterval(120000);
+        connect(&m_ready, &QTimer::timeout, this, [this]() {
+            if (m_done) return;
+            QObject::disconnect(m_refreshConnection);
+            m_refreshComplete = true;
+            tryRestore();
+        });
+        connect(&m_expiry, &QTimer::timeout, this, [this]() {
+            cancel("refresh completion timeout");
+        });
+        // Resolve the native signal through Qt's existing meta-object. No
+        // new MO2 function offset, hook, or native signal import is needed.
+        if (!refreshAlreadyComplete) {
+            m_refreshConnection = QObject::connect(view.m_core, SIGNAL(directoryStructureReady()),
+                &m_ready, SLOT(start()), Qt::QueuedConnection);
+            if (!m_refreshConnection) {
+                cancel("refresh signal unavailable");
+                return;
+            }
+        }
+        QApplication::instance()->installEventFilter(this);
+        m_expiry.start();
+        MO2_TRACE(QStringLiteral("post-creation focus waiting enabled=%1 already_ready=%2")
+            .arg(view.isEnabled() ? 1 : 0).arg(refreshAlreadyComplete ? 1 : 0));
+        // Installation can run a native modal dialog after refresh starts.
+        // Its directoryStructureReady may have fired before modInstalled.
+        if (refreshAlreadyComplete) m_ready.start();
+    }
+
+    ~CreatedItemFocus() override {
+        if (auto* app = QApplication::instance()) app->removeEventFilter(this);
+        QObject::disconnect(m_refreshConnection);
+    }
+
+    void cancel(const char* reason) {
+        if (m_done) return;
+        MO2_TRACE(QStringLiteral("post-creation focus cancelled reason=%1").arg(QString::fromLatin1(reason)));
+        (void)reason; // Trace arguments are not evaluated in Normal builds.
+        finish();
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (m_done) return false;
+        switch (event->type()) {
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonDblClick:
+        case QEvent::KeyPress:
+        case QEvent::Shortcut:
+        case QEvent::Wheel:
+        case QEvent::TouchBegin:
+        case QEvent::DragEnter:
+            // A press during the native disabled-window refresh cannot
+            // select a different item there. Do not abandon the repair for
+            // blocked input, but yield to an actual usable window/control.
+            if (blockedRefreshInput(watched)) {
+                MO2_TRACE(QStringLiteral("post-creation focus retained: blocked refresh input type=%1")
+                    .arg(static_cast<int>(event->type())));
+                break;
+            }
+            MO2_TRACE(QStringLiteral("post-creation focus input type=%1 view_enabled=%2")
+                .arg(static_cast<int>(event->type())).arg(m_view && m_view->isEnabled() ? 1 : 0));
+            cancel("new input");
+            break;
+        case QEvent::WindowActivate:
+            if (m_waitForMainActivation && m_refreshComplete && m_view &&
+                watched == m_view->window()) m_ready.start();
+            break;
+        case QEvent::EnabledChange:
+            if (watched == m_view.data()) {
+                MO2_TRACE(QStringLiteral("post-creation focus view enabled=%1")
+                    .arg(m_view->isEnabled() ? 1 : 0));
+                if (m_refreshComplete && m_view->isEnabled()) m_ready.start();
+            }
+            break;
+        default:
+            break;
+        }
+        return false;
+    }
+
+private:
+    bool blockedRefreshInput(QObject* watched) const {
+        if (!m_view || m_view->window()->isEnabled()) return false;
+        auto* window = m_view->window();
+        auto* active = QApplication::activeWindow();
+        auto* focused = QApplication::focusWidget();
+        if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
+            (active && active != window) || (focused && focused->window() != window))
+            return false;
+        // Application filters can see events directed to a QWindow or to a
+        // shortcut QObject, not just QWidget. Inspect the nearest widget
+        // owner where available. Respect any enabled or foreign receiver.
+        for (auto* receiver = watched; receiver; receiver = receiver->parent()) {
+            if (auto* widget = qobject_cast<QWidget*>(receiver))
+                return widget->window() == window && !widget->isEnabled();
+        }
+        // No widget receiver and no other active UI: the disabled main
+        // window cannot process the gesture. Never consume or replay it.
+        return true;
+    }
+
+    void finish() {
+        m_done = true;
+        m_ready.stop();
+        m_expiry.stop();
+        QObject::disconnect(m_refreshConnection);
+        if (auto* app = QApplication::instance()) app->removeEventFilter(this);
+        deleteLater();
+    }
+
+    void tryRestore() {
+        if (m_done) return;
+        if (!m_view || !m_valid()) {
+            cancel("creation context changed");
+            return;
+        }
+        // DirectoryRefresher's final progress normally re-enables the
+        // window before directoryStructureReady. Handle the opposite order
+        // too, by waiting for EnabledChange rather than retrying a timer.
+        if (!m_view->isEnabled() || !m_view->window()->isEnabled()) {
+            MO2_TRACE(QStringLiteral("post-creation focus refresh ready; waiting for enable"));
+            return;
+        }
+        auto* window = m_view->window();
+        auto* focused = QApplication::focusWidget();
+        if (!m_view->isVisible() ||
+            QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
+            (focused && focused->window() != window)) {
+            cancel("another window or popup active");
+            return;
+        }
+        if (!window->isActiveWindow()) {
+            auto* active = QApplication::activeWindow();
+            // Only the custom menu/dialog path may complete its refresh
+            // before Qt returns activation to MO2. Do not activate a window,
+            // steal attention or override a foreign control. Wait for the
+            // native activation event, subject to the usual input guards.
+            if (m_waitForMainActivation && (!active || active == window)) {
+                MO2_TRACE(QStringLiteral("context creation waiting for main window activation"));
+                return;
+            }
+            cancel("another window or popup active");
+            return;
+        }
+        // Stop observing before the one permitted repair. The callback
+        // validates the named row, selection and profile again.
+        auto restore = std::move(m_restore);
+        finish();
+        restore();
+    }
+
+    QPointer<ModListView> m_view;
+    std::function<bool()> m_valid;
+    std::function<void()> m_restore;
+    QTimer m_ready;
+    QTimer m_expiry;
+    QMetaObject::Connection m_refreshConnection;
+    bool m_refreshComplete = false;
+    bool m_done = false;
+    bool m_waitForMainActivation = false;
+};
+}
+
+// Observe only new direct children of the mod list. ChildAdded can arrive
+// before the derived QMenu is constructed, so use its first ActionAdded to
+// connect the fully identified native menu's aboutToShow signal. The actual
+// augmentation runs before Qt calculates popup geometry, not after showing it.
+namespace {
+class ContextMenuObserver final : public QObject {
+public:
+    ContextMenuObserver(ModListView* view, std::function<void(QMenu*)> populate, QObject* owner)
+        : QObject(owner), m_view(view), m_populate(std::move(populate)) {
+        view->installEventFilter(this);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (!m_view) return false;
+        if (watched == m_view.data() && event->type() == QEvent::ChildAdded) {
+            auto* child = static_cast<QChildEvent*>(event)->child();
+            // Only QObject operations are safe during ChildAdded.
+            child->installEventFilter(this);
+            // Non-menu children are not observed beyond construction.
+            QTimer::singleShot(0, this, [this, guarded = QPointer<QObject>(child)]() {
+                if (guarded) guarded->removeEventFilter(this);
+            });
+        } else if (event->type() == QEvent::ActionAdded && watched->parent() == m_view.data() &&
+                   strcmp(watched->metaObject()->className(), "ModListContextMenu") == 0) {
+            auto* menu = static_cast<QMenu*>(watched);
+            watched->removeEventFilter(this);
+            connect(menu, &QMenu::aboutToShow, this, [this, menu]() {
+                m_populate(menu);
+            }, Qt::SingleShotConnection);
+        }
+        return false;
+    }
+
+private:
+    QPointer<ModListView> m_view;
+    std::function<void(QMenu*)> m_populate;
+};
+}
+
+// These signals are observed, not replaced. Native installation has already
+// attempted to select its result when modInstalled reaches this UI slot.
+void Plugin::onNativeRefreshStarted() { m_nativeRefreshPending = true;
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+    traceIntegrityDisk(m_settings->m_organizer.profilePath(), QStringLiteral("refresh-start"));
+    traceWatchFiles(QStringLiteral("watch-refresh-start"));
+#endif
+}
+void Plugin::onNativeRefreshFinished() { m_nativeRefreshPending = false;
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+    traceIntegrityDisk(m_settings->m_organizer.profilePath(), QStringLiteral("refresh-end"));
+    traceWatchFiles(QStringLiteral("watch-refresh-end"));
+#endif
+    scheduleHierarchyCheck();
+}
+void Plugin::onNativeModInstalled(const QString& name) {
+    if (m_nativeRefreshTracked && m_modListView && m_settings && m_settings->pluginState())
+        selectCreatedItem(*m_modListView, name, CreationFocusKind::InstalledMod);
+}
+
 void Plugin::installUi() {
     migrateExistingProfiles();
 	m_modListView->installEventFilter(this);
     m_modListView->viewport()->installEventFilter(this);
+    if (!m_nativeRefreshTracked) {
+        auto* core = m_modListView->m_core;
+        // Qt meta-object connections avoid importing additional native symbols.
+        const auto started = connect(core, SIGNAL(refreshTriggered()), this,
+            SLOT(onNativeRefreshStarted()), Qt::UniqueConnection);
+        const auto finished = connect(core, SIGNAL(directoryStructureReady()), this,
+            SLOT(onNativeRefreshFinished()), Qt::UniqueConnection);
+        const auto installed = connect(core, SIGNAL(modInstalled(QString)), this,
+            SLOT(onNativeModInstalled(QString)), Qt::UniqueConnection);
+        if (started && finished && installed) {
+            m_nativeRefreshTracked = true;
+            m_connections.push_back(started);
+            m_connections.push_back(finished);
+            m_connections.push_back(installed);
+        } else {
+            QObject::disconnect(started);
+            QObject::disconnect(finished);
+            QObject::disconnect(installed);
+            MO2_TRACE(QStringLiteral("install focus unavailable: native lifecycle signal missing"));
+        }
+    }
+    if (!m_contextMenuObserver)
+        m_contextMenuObserver = new ContextMenuObserver(m_modListView, [this](QMenu* menu) {
+            if (m_settings && m_settings->pluginState()) populateContextMenu(menu);
+        }, this);
+    if (!m_recursiveVersionDelegate) {
+        auto* native = m_modListView->itemDelegateForColumn(ModList::COL_VERSION);
+        if (native) {
+            m_nativeVersionDelegate = native;
+            m_recursiveVersionDelegate = Override::createVersionDelegate(m_modListView, native);
+            m_modListView->setItemDelegateForColumn(ModList::COL_VERSION, m_recursiveVersionDelegate.data());
+        }
+    }
 	m_modListView->setIndentation(0);
 	m_modListView->m_byPriorityProxy->m_dropPosition = static_cast<ModListView::DropPosition>(INT_MAX);
 
@@ -1185,6 +1754,21 @@ void Plugin::installUi() {
 
 void Plugin::uninstall() {
     ++m_selectionEpoch;
+    m_shiftBranchGesture.reset();
+    if (m_createdItemFocus)
+        static_cast<CreatedItemFocus*>(m_createdItemFocus.data())->cancel("plugin disabled");
+    m_createdItemFocus = nullptr;
+    m_nativeRefreshTracked = false;
+    m_nativeRefreshPending = false;
+    delete m_contextMenuObserver.data();
+    m_contextMenuObserver = nullptr;
+    if (m_recursiveVersionDelegate) {
+        if (m_modListView->itemDelegateForColumn(ModList::COL_VERSION) == m_recursiveVersionDelegate.data())
+            m_modListView->setItemDelegateForColumn(ModList::COL_VERSION, m_nativeVersionDelegate.data());
+        delete m_recursiveVersionDelegate.data();
+    }
+    m_recursiveVersionDelegate = nullptr;
+    m_nativeVersionDelegate = nullptr;
 	for (const auto [src, old] : Utils::Injector::data()) {
 		Utils::Injector::uninstall(src);
 	}
@@ -1291,75 +1875,203 @@ std::vector<int> Plugin::selectedModIndexes() const {
     return indexes;
 }
 
-// A selection of nested headers takes precedence over their selected children.
-// -1: mods only; -2: ambiguous/unsupported selection; otherwise first header.
-int Plugin::selectedDetachSeparator(std::vector<int>* headers) const {
-    const auto indexes = selectedModIndexes();
-    std::vector<int> selected;
-    for (int id : indexes) {
-        const auto mod = ModInfo::getByIndex(id);
-        if (!mod || !mod->isSeparator()) continue;
-        if (getNest(mod) != 1) return -2;
-        selected.push_back(id);
-    }
-    if (selected.empty()) return -1;
-    if (!m_modListView->hasCollapsibleSeparators()) return -2;
-    auto* proxy = m_modListView->m_byPriorityProxy;
-    const std::set<int> headerSet(selected.begin(), selected.end());
-    for (int id : selected) {
-        if (!proxy->m_IndexToItem.contains(id)) return -2;
-        const auto* item = proxy->m_IndexToItem.at(id).get();
-        if (!item->parent || !item->parent->mod || !item->parent->mod->isSeparator() ||
-            getNest(item->parent->mod) != 0) return -2;
-    }
-    for (int id : indexes) {
-        if (headerSet.contains(id)) continue;
-        if (!proxy->m_IndexToItem.contains(id)) return -2;
-        const auto* item = proxy->m_IndexToItem.at(id).get();
-        if (!item->parent || !headerSet.contains(static_cast<int>(item->parent->index)) ||
-            !item->mod || item->mod->isSeparator() || item->mod->isBackup() || item->mod->isOverwrite()) return -2;
-    }
-    if (headers) *headers = selected;
-    return selected.front();
+
+// Selection only: never touch hierarchy metadata, priorities or history.
+// Resolve a created item after scrolling, which may cause a deferred tree
+// layout to settle. Installations retain the selection native MO2 attempted.
+bool Plugin::selectCreatedSeparator(ModListView& view, const QString& name) {
+    return selectCreatedItem(view, name, CreationFocusKind::Separator);
 }
 
-// Resolve a normal separator group without treating its selected mods as
-// independent attachment requests. -1 means mods only; -2 means invalid.
-int Plugin::selectedNestSeparator(std::vector<int>* headers) const {
+bool Plugin::selectCreatedMod(ModListView& view, const QString& name) {
+    return selectCreatedItem(view, name, CreationFocusKind::EmptyMod);
+}
+
+bool Plugin::selectCreatedItem(ModListView& view, const QString& name, CreationFocusKind kind,
+    const QString& parentName) {
+    auto* plugin = s_instance;
+    if (!plugin || plugin->m_modListView != &view || !plugin->m_settings ||
+        !plugin->m_settings->pluginState() || !view.hasCollapsibleSeparators() ||
+        view.sortOrder() != Qt::AscendingOrder || view.sortColumn() != ModList::COL_PRIORITY ||
+        !view.model() || !view.selectionModel()) return false;
+    const auto profilePath = plugin->m_settings->m_organizer.profilePath();
+    if (profilePath.isEmpty()) return false;
+    const bool nested = kind == CreationFocusKind::NestedSeparator;
+    const bool separator = kind == CreationFocusKind::Separator || nested;
+    if (nested && parentName.isEmpty()) return false;
+    const bool installed = kind == CreationFocusKind::InstalledMod;
+    if (installed && !plugin->m_nativeRefreshTracked) return false;
+    const auto epoch = ++plugin->m_selectionEpoch;
+    const auto contextMatches = [plugin, guardedView = QPointer<ModListView>(&view),
+        model = QPointer<QAbstractItemModel>(view.model()),
+        selection = QPointer<QItemSelectionModel>(view.selectionModel()), profilePath, epoch]() {
+        return guardedView && model && selection && plugin->m_modListView == guardedView.data() &&
+            plugin->m_settings && plugin->m_settings->pluginState() && plugin->m_selectionEpoch == epoch &&
+            plugin->m_settings->m_organizer.profilePath() == profilePath &&
+            guardedView->model() == model.data() && guardedView->selectionModel() == selection.data() &&
+            guardedView->hasCollapsibleSeparators() && guardedView->sortOrder() == Qt::AscendingOrder &&
+            guardedView->sortColumn() == ModList::COL_PRIORITY;
+    };
+    const auto resolve = [plugin, name, separator, nested, parentName]() -> QModelIndex {
+        auto* liveView = plugin->m_modListView;
+        const auto id = ModInfo::getIndex(name);
+        if (id >= ModInfo::getNumMods()) return {};
+        const auto info = ModInfo::getByIndex(id);
+        if (!info || info->isSeparator() != separator || info->name() != name ||
+            (!separator && (info->isBackup() || info->isOverwrite() || info->isForeign()))) return {};
+        const auto row = liveView->indexModelToView(liveView->m_core->modList()->index(
+            static_cast<int>(id), 0));
+        const auto value = row.data(ModList::IndexRole);
+        if (!row.isValid() || !value.isValid() || value.toUInt() != id) return {};
+        // Restore only the intended separator. Native independent creation
+        // remains root-only; the new command verifies the exact main owner.
+        if (nested) {
+            const auto parent = row.parent();
+            const auto parentId = parent.data(ModList::IndexRole);
+            if (!parent.isValid() || !parentId.isValid() || (Hierarchy::liveDepth == 1 && parent.parent().isValid())) return {};
+            const auto owner = ModInfo::getByIndex(parentId.toUInt());
+            if (!owner || !owner->isSeparator() || owner->name() != parentName) return {};
+        } else if (separator && row.parent().isValid()) return {};
+        return row;
+    };
+    const auto first = resolve();
+    if (!first.isValid()) return false;
+    // A native install may add its new row to an existing multi-selection.
+    // A verified multi-selection is focus-only, never collapsed to one row.
+    const auto selectionNames = [plugin]() -> std::optional<std::vector<QString>> {
+        std::vector<QString> names;
+        for (const int id : plugin->selectedModIndexes()) {
+            if (id < 0 || static_cast<unsigned>(id) >= ModInfo::getNumMods()) return std::nullopt;
+            const auto info = ModInfo::getByIndex(id);
+            if (!info || info->name().isEmpty()) return std::nullopt;
+            names.push_back(info->name());
+        }
+        std::sort(names.begin(), names.end());
+        if (std::adjacent_find(names.begin(), names.end()) != names.end()) return std::nullopt;
+        return names;
+    };
+    std::optional<std::vector<QString>> installedMultiSelection;
+    if (installed) {
+        // Native onModInstalled already scrolled/selected. Only repair when
+        // that selection/current row identify the installed item.
+        const int installedId = first.data(ModList::IndexRole).toInt();
+        const auto nativeSelection = plugin->selectedModIndexes();
+        const auto current = view.selectionModel()->currentIndex();
+        if (!current.isValid() || current.data(ModList::IndexRole).toInt() != installedId ||
+            (!nativeSelection.empty() &&
+             std::find(nativeSelection.begin(), nativeSelection.end(), installedId) == nativeSelection.end())) {
+            MO2_TRACE(QStringLiteral("install focus skipped: native selection differs"));
+            return false;
+        }
+        if (nativeSelection.size() > 1) {
+            installedMultiSelection = selectionNames();
+            if (!installedMultiSelection || installedMultiSelection->size() != nativeSelection.size())
+                return false;
+        }
+    } else {
+        view.scrollTo(first, QAbstractItemView::EnsureVisible);
+        if (!contextMatches()) return true;
+        const auto row = resolve();
+        if (!row.isValid()) return true;
+        view.setCurrentIndex(row);
+        if (!contextMatches()) return true;
+        const auto currentRow = resolve();
+        if (!currentRow.isValid()) return true;
+        view.selectionModel()->setCurrentIndex(currentRow, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        if (!contextMatches()) return true;
+        view.setFocus(Qt::OtherFocusReason);
+        if (!contextMatches()) return true;
+    }
+    MO2_TRACE(QStringLiteral("post-creation selection immediate kind=%1 actual=%2 focus=%3")
+        .arg(static_cast<int>(kind)).arg(Diagnostic::ids(plugin->selectedModIndexes()))
+        .arg(view.hasFocus() ? 1 : 0));
+
+    if (plugin->m_createdItemFocus)
+        static_cast<CreatedItemFocus*>(plugin->m_createdItemFocus.data())->cancel("new creation or install");
+    plugin->m_createdItemFocus = new CreatedItemFocus(view, contextMatches,
+        [plugin, contextMatches, resolve, selectionNames, installedMultiSelection]() {
+            if (!contextMatches()) return;
+            auto* liveView = plugin->m_modListView;
+            const auto deferredRow = resolve();
+            if (!deferredRow.isValid()) return;
+            const int id = deferredRow.data(ModList::IndexRole).toInt();
+            const auto observed = plugin->selectedModIndexes();
+            // The refresh may invalidate selection, but never replace a
+            // different selected row. The observer cancels on new input,
+            // so a native focus transfer within the same window is safe.
+            auto* selection = liveView->selectionModel();
+            if (installedMultiSelection) {
+                if (selectionNames() != installedMultiSelection || selection->currentIndex() != deferredRow) {
+                    MO2_TRACE(QStringLiteral("install focus skipped: multi-selection changed"));
+                    return;
+                }
+                // Focus only. Never reselect or discard any of these rows.
+            } else {
+                if (!observed.empty() && observed != std::vector<int>{id}) {
+                    MO2_TRACE(QStringLiteral("post-creation focus skipped expected=%1 actual=%2")
+                        .arg(id).arg(Diagnostic::ids(observed)));
+                    return;
+                }
+                if (selection->currentIndex() != deferredRow || observed.empty())
+                    selection->setCurrentIndex(deferredRow, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            }
+            if (!contextMatches()) return;
+            if (!liveView->hasFocus()) liveView->setFocus(Qt::OtherFocusReason);
+            if (!contextMatches()) return;
+            MO2_TRACE(QStringLiteral("post-creation focus refresh complete expected=%1 actual=%2 focus=%3 enabled=%4")
+                .arg(id).arg(Diagnostic::ids(plugin->selectedModIndexes()))
+                .arg(liveView->hasFocus() ? 1 : 0).arg(liveView->isEnabled() ? 1 : 0));
+        }, plugin, (installed || (nested && plugin->m_nativeRefreshTracked)) && !plugin->m_nativeRefreshPending,
+            nested);
+    return true;
+}
+
+// The same pure resolution is used by the menu and the hotkeys. Keep the
+// actual Qt selection untouched; only the operation's input is filtered.
+// -1: ordinary mods only; -2: unsupported selection; otherwise first header.
+int Plugin::selectedSeparatorAction(bool nesting, std::vector<int>* headers,
+                                    std::vector<int>* effectiveRows) const {
+    if (headers) headers->clear();
+    if (effectiveRows) effectiveRows->clear();
+    if (!m_modListView || !m_modListView->selectionModel()) return -2;
     const auto indexes = selectedModIndexes();
-    std::vector<int> selectedHeaders;
-    bool allMain = true;
-    for (int id : indexes) {
-        const auto mod = ModInfo::getByIndex(id);
-        if (!mod || !mod->isSeparator()) continue;
-        selectedHeaders.push_back(id);
-        if (getNest(mod) != 0) allMain = false;
+    bool hasSeparator = false;
+    for (int selectedId : indexes) {
+        const auto selectedMod = ModInfo::getByIndex(selectedId);
+        if (!selectedMod) return -2;
+        if (selectedMod->isSeparator()) hasSeparator = true;
     }
-    if (headers) *headers = selectedHeaders;
-    if (selectedHeaders.empty()) return -1;
-    if (!allMain) return -2;
-    const int header = selectedHeaders.front();
-    if (selectedHeaders.size() > 1) {
-        const auto layout = captureMovementLayout(true);
-        return layout && MovementPlan::nestBatch(*layout, indexes) ? header : -2;
+    if (!hasSeparator) return -1;
+    if (static_cast<std::size_t>(m_modListView->selectionModel()->selectedRows().size()) != indexes.size())
+        return -2;
+    const auto selectionLayout = captureMovementLayout(true);
+    if (!selectionLayout) return -2;
+    const auto resolved = SelectionPlan::resolve(*selectionLayout, indexes,
+        nesting ? SelectionPlan::Operation::Nest : SelectionPlan::Operation::Detach, m_settings->maximumNestingDepth());
+    if (!resolved) return -2;
+    if (DeepPlan::deep(*selectionLayout) || DeepPlan::deep(resolved->expected)) {
+        if (!DeepPlan::orderMoves(*selectionLayout, resolved->expected,
+            DeepPlan::branches(*selectionLayout, resolved->headers))) return -2;
+    } else if (nesting) {
+        // One-layer nesting is metadata-only. Never silently reorder rows.
+        if (MovementPlan::ids(resolved->expected) != MovementPlan::ids(*selectionLayout)) return -2;
+        if (resolved->headers.size() > 1 &&
+            MovementPlan::nestBatch(*selectionLayout, resolved->effectiveRows) != resolved->expected) return -2;
+    } else {
+        const auto legacy = MovementPlan::detach(*selectionLayout, resolved->headers);
+        if (!legacy || legacy->expected != resolved->expected) return -2;
     }
-    if (!m_modListView->hasCollapsibleSeparators()) return -2;
-    auto* proxy = m_modListView->m_byPriorityProxy;
-    if (!proxy->m_IndexToItem.contains(header)) return -2;
-    const auto* item = proxy->m_IndexToItem.at(header).get();
-    if (item->parent != &proxy->m_Root) return -2;
-    for (const auto* child : item->children)
-        if (child->mod && child->mod->isSeparator()) return -2;
-    for (int id : indexes) {
-        if (id == header) continue;
-        if (!proxy->m_IndexToItem.contains(id) ||
-            proxy->m_IndexToItem.at(id)->parent != item) return -2;
-    }
-    for (const auto* sibling : proxy->m_Root.children) {
-        if (sibling == item) break;
-        if (sibling->mod && sibling->mod->isSeparator()) return header;
-    }
-    return -2;
+    if (headers) *headers = resolved->headers;
+    if (effectiveRows) *effectiveRows = resolved->effectiveRows;
+    return resolved->headers.front();
+}
+
+int Plugin::selectedDetachSeparator(std::vector<int>* headers) const {
+    return selectedSeparatorAction(false, headers);
+}
+
+int Plugin::selectedNestSeparator(std::vector<int>* headers, std::vector<int>* effectiveRows) const {
+    return selectedSeparatorAction(true, headers, effectiveRows);
 }
 
 // Plan against the original tree, not the changing selection or intermediate
@@ -1368,6 +2080,15 @@ bool Plugin::batchNormalMods(bool adding, bool execute) {
     if (!m_modListView || !m_modListView->hasCollapsibleSeparators() ||
         m_modListView->sortOrder() != Qt::AscendingOrder ||
         m_modListView->sortColumn() != ModList::COL_PRIORITY) return false;
+    if constexpr (Hierarchy::liveDepth > 1) {
+        const auto layout = captureMovementLayout(true);
+        if (layout && DeepPlan::deep(*layout)) {
+            const auto selected = selectedModIndexes();
+            const auto expected = DeepPlan::normalMods(*layout, selected, adding, m_settings->dragDropBehavior() == 0);
+            if (!expected) return false;
+            return !execute || applyDeepMovement(*layout, *expected, selected);
+        }
+    }
     if (!adding) return detachNormalMods(selectedModIndexes(), execute);
     auto* core = m_modListView->m_core;
     auto profile = core->currentProfile();
@@ -1727,6 +2448,40 @@ bool Plugin::detachNormalMods(const std::vector<int>& indexes, bool execute) {
     return true;
 }
 
+namespace {
+// Prove membership using the unfiltered native priority tree. A filtered
+// or collapsed view is never evidence that a separator is empty. On commit
+// require exactly the newly nested separator headers, in native tree order.
+bool firstNestChildrenMatch(const ModListView& view, int parentId,
+    const std::vector<int>& children) {
+    if (parentId < 0 || !view.m_core || !view.m_sortProxy || !view.m_byPriorityProxy ||
+        !view.hasCollapsibleSeparators() || view.sortOrder() != Qt::AscendingOrder ||
+        view.sortColumn() != ModList::COL_PRIORITY || view.model() != view.m_sortProxy ||
+        view.m_sortProxy->sourceModel() != view.m_byPriorityProxy ||
+        !view.m_core->currentProfile() ||
+        view.m_byPriorityProxy->m_profile != view.m_core->currentProfile() ||
+        view.m_byPriorityProxy->sourceModel() != view.m_core->modList()) return false;
+    const auto* proxy = view.m_byPriorityProxy;
+    const auto parent = proxy->m_IndexToItem.find(static_cast<unsigned int>(parentId));
+    if (parent == proxy->m_IndexToItem.end() || !parent->second) return false;
+    const auto* item = parent->second.get();
+    if (!item->parent || !item->mod || !item->mod->isSeparator() ||
+        item->children.size() != children.size()) return false;
+    std::size_t level = 0;
+    for (auto* ancestor = item->parent; ancestor && ancestor != &proxy->m_Root; ancestor = ancestor->parent)
+        ++level;
+    if (level >= Hierarchy::liveDepth) return false;
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        if (children[i] < 0) return false;
+        const auto child = proxy->m_IndexToItem.find(static_cast<unsigned int>(children[i]));
+        if (child == proxy->m_IndexToItem.end() || !child->second ||
+            item->children[i] != child->second.get() || child->second->parent != item ||
+            !child->second->mod || !child->second->mod->isSeparator()) return false;
+    }
+    return true;
+}
+}
+
 bool Plugin::nestSelectedUnderPrevious() {
     MO2_TRACE_SCOPE("nestSelectedUnderPrevious");
 	if (!m_modListView || !m_modListView->m_core->currentProfile() ||
@@ -1735,9 +2490,23 @@ bool Plugin::nestSelectedUnderPrevious() {
 		return false;
     const auto indexes = selectedModIndexes();
     std::vector<int> headers;
-    const int header = selectedNestSeparator(&headers);
+    std::vector<int> effectiveRows;
+    const int header = selectedNestSeparator(&headers, &effectiveRows);
+    MO2_TRACE(QStringLiteral("nest selection ids=%1 headers=%2 resolved=%3 focus=%4 effective=%5")
+        .arg(Diagnostic::ids(indexes)).arg(Diagnostic::ids(headers)).arg(header)
+        .arg(m_modListView->hasFocus() ? 1 : 0).arg(Diagnostic::ids(effectiveRows)));
     if (header == -2 || indexes.empty()) return false;
-    if (headers.size() > 1) return nestSelectedBatch(indexes);
+    if (header >= 0) {
+        const auto layout = captureMovementLayout(true);
+        const auto plan = layout ? SelectionPlan::resolve(*layout, indexes, SelectionPlan::Operation::Nest, m_settings->maximumNestingDepth()) : std::nullopt;
+        if (!plan) return false;
+        if (DeepPlan::deep(*layout) || DeepPlan::deep(plan->expected) ||
+            headers.size() > 1 || effectiveRows != indexes)
+            return nestSelectedBatch(indexes, effectiveRows);
+    } else if constexpr (Hierarchy::liveDepth > 1) {
+        const auto layout = captureMovementLayout(true);
+        if (layout && DeepPlan::deep(*layout)) return batchNormalMods(true, true);
+    }
     if (header < 0 && indexes.size() > 1) return batchNormalMods(true, true);
     const int selectedIndex = header >= 0 ? header : indexes.front();
 	auto mod = ModInfo::getByIndex(selectedIndex);
@@ -1801,15 +2570,36 @@ bool Plugin::nestSelectedUnderPrevious() {
 		}
 	}
 	if (candidate < 0) return false;
-	setMaxSize(mod, -1);
-	setNest(mod, 1); // One level only: normal separator -> sub-separator.
-	Utils::modListLayoutChanged(*m_modListView);
+    // Only remember a genuinely empty destination for this explicit nest.
+    // Do not normalize the saved state of other separators (including empty
+    // siblings), or change any history/refresh handling.
+    ExpansionState firstChildExpansion;
+    if (firstNestChildrenMatch(*m_modListView, candidate, {})) {
+        firstChildExpansion = captureExpansionState({candidate});
+    }
+    const auto priorLayout = captureMovementLayout(true);
+    if (!priorLayout || selectedModIndexes() != indexes) return false;
+    const auto resolved = SelectionPlan::resolve(*priorLayout, indexes, SelectionPlan::Operation::Nest, m_settings->maximumNestingDepth());
+    if (!resolved || resolved->headers != std::vector<int>{selectedIndex} ||
+        MovementPlan::ids(resolved->expected) != MovementPlan::ids(*priorLayout)) return false;
+    MO2_TRACE(QStringLiteral("context nest headers=%1 ignored=%2 effective=%3")
+        .arg(Diagnostic::ids(resolved->headers), Diagnostic::ids(resolved->ignoredRows),
+             Diagnostic::ids(resolved->effectiveRows)));
+    if (!applyPlannedMovement(*priorLayout, resolved->expected, []() { return true; })) return false;
+    if (firstChildExpansion.headers.size() == 1 &&
+        firstChildExpansion.headers.front().first == candidate &&
+        expansionContextMatches(firstChildExpansion) &&
+        firstNestChildrenMatch(*m_modListView, candidate, {selectedIndex})) {
+        firstChildExpansion.headers.front().second = true;
+        restoreExpansionState(firstChildExpansion);
+        MO2_TRACE(QStringLiteral("first child nest destination=%1 child=%2").arg(candidate).arg(selectedIndex));
+    }
 	return true;
 }
 
 // Batch nesting changes only depth/size metadata. The shared commit gate
 // verifies exact priorities, ownership and recovery before history is recorded.
-bool Plugin::nestSelectedBatch(const std::vector<int>& indexes) {
+bool Plugin::nestSelectedBatch(const std::vector<int>& indexes, const std::vector<int>& effectiveRows) {
     MO2_TRACE_SCOPE("nestSelectedBatch");
     if (!m_settings || !m_settings->pluginState() || !m_modListView ||
         !m_modListView->selectionModel() ||
@@ -1817,18 +2607,53 @@ bool Plugin::nestSelectedBatch(const std::vector<int>& indexes) {
         return false;
     const auto before = captureMovementLayout(true);
     if (!before) return false;
-    const auto expected = MovementPlan::nestBatch(*before, indexes);
-    if (!expected) return false;
+    if (selectedModIndexes() != indexes) return false;
+    const auto resolved = SelectionPlan::resolve(*before, indexes, SelectionPlan::Operation::Nest, m_settings->maximumNestingDepth());
+    if (!resolved || resolved->effectiveRows != effectiveRows) return false;
+    const auto& expected = resolved->expected;
+    const bool deeper = DeepPlan::deep(*before) || DeepPlan::deep(expected);
+    if (!deeper && (MovementPlan::ids(expected) != MovementPlan::ids(*before) ||
+        (resolved->headers.size() > 1 &&
+         MovementPlan::nestBatch(*before, effectiveRows) != expected))) return false;
+    MO2_TRACE(QStringLiteral("context nest headers=%1 ignored=%2 effective=%3")
+        .arg(Diagnostic::ids(resolved->headers), Diagnostic::ids(resolved->ignoredRows),
+             Diagnostic::ids(effectiveRows)));
     std::vector<int> headerIds;
     for (const auto& entry : *before)
         if (entry.kind == MovementPlan::Kind::Separator) headerIds.push_back(entry.id);
     auto expansion = captureExpansionState(headerIds);
+    // Batch nesting can have several independent receiving main separators.
+    // Record only empty receivers, using the verified plan and actual tree.
+    std::map<int, std::vector<int>> firstChildParents;
+    const auto expectedOwners = MovementPlan::owners(expected);
+    if (expectedOwners) {
+        for (int movedHeader : resolved->headers) {
+            const auto& newEntry = expected[static_cast<std::size_t>(MovementPlan::position(expected, movedHeader))];
+            const int receiver = expectedOwners->at(newEntry.id);
+            if (firstChildParents.contains(receiver) ||
+                firstNestChildrenMatch(*m_modListView, receiver, {}))
+                firstChildParents[receiver].push_back(newEntry.id);
+        }
+    }
     MO2_TRACE(QStringLiteral("batch nest selected ids=%1").arg(Diagnostic::ids(indexes)));
-    if (!applyPlannedMovement(*before, *expected, []() { return true; })) return false;
+    if (deeper ? !applyDeepMovement(*before, expected, DeepPlan::branches(*before, resolved->headers)) :
+        !applyPlannedMovement(*before, expected, []() { return true; })) return false;
     m_pendingBatchNest = true;
     if (expansionContextMatches(expansion)) {
+        // Keep the existing batch view/selection restoration, changing only
+        // the intended empty receivers' state after a verified commit.
+        for (auto& [headerId, desiredExpanded] : expansion.headers) {
+            const auto receiver = firstChildParents.find(headerId);
+            if (receiver != firstChildParents.end() &&
+                firstNestChildrenMatch(*m_modListView, headerId, receiver->second)) {
+                desiredExpanded = true;
+                MO2_TRACE(QStringLiteral("first child batch nest destination=%1 children=%2")
+                    .arg(headerId).arg(Diagnostic::ids(receiver->second)));
+            }
+        }
         restoreExpansionState(expansion);
-        preserveHistorySelection(indexes, snapshot());
+        if (resolved->ignoredRows.empty() || MovementPlan::selectionMayContinue(indexes, selectedModIndexes()))
+            preserveHistorySelection(indexes, snapshot());
         queueBatchNestView(std::move(expansion), indexes, snapshot());
     }
     MO2_TRACE(QStringLiteral("batch nest selection verified=%1 actual=%2")
@@ -1837,43 +2662,341 @@ bool Plugin::nestSelectedBatch(const std::vector<int>& indexes) {
     return true;
 }
 
+// Called after the tree settles and again on opening Quick Settings.
+// 0 = no action, 1 = exact pair, 2 = invalid with no qualifying pair.
+int Plugin::hierarchyNotice(bool announce) {
+    auto* self=s_instance;
+    if (!self || !self->m_settings || !self->m_modListView ||
+        self->m_restoring || self->m_nativeRefreshPending || s_previewDrag ||
+        self->m_plannedRecoveryFailed || !self->m_settings->pluginState()) return 0;
+    const auto path=self->m_settings->m_organizer.profilePath();
+    if (path.isEmpty()) return 0;
+    int state=0;
+    if (self->m_settings->subSeparatorsEnabled()) {
+        auto* view=self->m_modListView;
+        if (!view->m_core || !view->hasCollapsibleSeparators() ||
+            view->sortOrder()!=Qt::AscendingOrder || view->sortColumn()!=ModList::COL_PRIORITY) return 0;
+        const auto profile=view->m_core->currentProfile();
+        if (!profile || QDir(path).dirName()!=profile->name()) return 0;
+        std::vector<int> order;
+        for (const auto& [priority,id]:profile->getAllIndexesByPriority()) {
+            if (static_cast<int>(priority)!=static_cast<int>(order.size())) return 0;
+            order.push_back(static_cast<int>(id));
+        }
+        const auto live=inspectRestoreOrder(path,order);
+        if (!live || live->empty() || self->m_settings->m_organizer.profilePath()!=path) return 0;
+        const bool match=matchingRestore(path,*live).has_value();
+        state=RestoreGuard::notice(*live,match);
+    }
+    if (announce && (path!=self->m_noticeProfile || state!=self->m_noticeState)) {
+        self->m_noticeProfile=path;
+        self->m_noticeState=state;
+        MO2_TRACE(QStringLiteral("RESTORE detection state=%1 profile=%2").arg(state).arg(path));
+        if (state) {
+            auto* bar=self->m_modListView->window()->findChild<QStatusBar*>();
+            if (bar && bar->currentMessage().isEmpty())
+                bar->showMessage(state==1 ?
+                    tr("MO2 Essentials | A matching hierarchy is available. Review it in Quick Settings.") :
+                    tr("MO2 Essentials | Check the separator hierarchy in Quick Settings."),10000);
+        }
+    }
+    return state;
+}
+
+void Plugin::scheduleHierarchyCheck() {
+    if (s_instance && s_instance->m_noticeTimer) s_instance->m_noticeTimer->start();
+}
+
+void Plugin::checkRestoredHierarchy() {
+    auto* self=s_instance;
+    if (!self || !self->m_settings || !self->m_modListView) return;
+    auto* view=self->m_modListView;
+    const auto path=self->m_settings->m_organizer.profilePath();
+    auto ready=[&]() {
+        return self==s_instance && self->m_modListView==view && !self->m_restoring &&
+            !self->m_nativeRefreshPending && !self->m_plannedRecoveryFailed &&
+            self->m_settings->pluginState() && self->m_settings->subSeparatorsEnabled() &&
+            self->m_settings->m_organizer.profilePath()==path;
+    };
+    if (!ready()) return;
+    const auto live=self->captureMovementLayout(false);
+    if (!live) {
+        QMessageBox::information(view,tr("Hierarchy check"),tr("Use ascending Priority with collapsible separators enabled and wait for refresh to finish."));
+        return;
+    }
+    const auto target=matchingRestore(path,*live);
+    if (!target) {
+        MO2_TRACE(QStringLiteral("RESTORE no exact match"));
+        if (!MovementPlan::owners(*live)) {
+            QString reason;
+            self->captureMovementLayout(true,&reason);
+            QMessageBox warning(QMessageBox::Warning,tr("Hierarchy needs attention"),
+                tr("A stored separator depth does not fit this mod order. No matching checkpoint was found. Nothing changed."),
+                QMessageBox::Ok,view);
+            warning.setTextFormat(Qt::PlainText);
+            warning.setInformativeText(tr("Back up this profile before editing. If you have a known good backup, restore modlist.txt and SubSeparator.ini from the same save with MO2 closed. Do not guess a parent."));
+            warning.setDetailedText(reason);
+            warning.exec();
+        } else {
+            QMessageBox::information(view,tr("Hierarchy check"),tr("No matching earlier hierarchy for this profile and order. Nothing changed."));
+        }
+        return;
+    }
+    QStringList changes;
+    const auto owners=MovementPlan::owners(*target);
+    if (!owners) return;
+    for (size_t i=0;i<live->size();++i) {
+        const auto& row=target->at(i);
+        if (row==live->at(i)) continue;
+        const int parent=owners->at(row.id);
+        const QString destination=parent<0 ? tr("Main separator") :
+            tr("Under %1").arg(ModInfo::getByIndex(parent)->name());
+        changes << tr("%1 → %2 (depth %3)")
+            .arg(ModInfo::getByIndex(row.id)->name(),destination).arg(row.depth);
+    }
+    QMessageBox box(QMessageBox::Question,tr("Restore matching hierarchy"),
+        tr("Restore the earlier hierarchy in %1? This keeps the current mod order and clears Undo and Redo.").arg(QDir(path).dirName()),
+        QMessageBox::Yes|QMessageBox::Cancel,view);
+    box.setTextFormat(Qt::PlainText);
+    box.setInformativeText(changes.mid(0,4).join(QStringLiteral("\n")));
+    if (changes.size()>4) box.setDetailedText(changes.join(QStringLiteral("\n")));
+    box.setDefaultButton(QMessageBox::Cancel);
+    if (box.exec()!=QMessageBox::Yes) { MO2_TRACE(QStringLiteral("RESTORE cancelled")); return; }
+    if (!ready() || self->captureMovementLayout(false)!=live || matchingRestore(path,*live)!=target) {
+        MOBase::reportError(tr("Profile or hierarchy changed during confirmation. Recovery cancelled."));
+        return;
+    }
+    const bool written=writeRestoreFields(path,*live,*target,true);
+    if (written && ready()) Utils::modListLayoutChanged(*view);
+    if (written && ready() && self->captureMovementLayout(true)==target) {
+        self->clearMovementHistory();
+        self->m_detachState={};
+        MO2_TRACE(QStringLiteral("RESTORE verified"));
+        QMessageBox::information(view,tr("Hierarchy check"),tr("Hierarchy restored and verified. Native order is unchanged."));
+        return;
+    }
+    bool reverted=ready() && self->captureMovementLayout(false)==live;
+    if (!reverted && ready() && self->captureMovementLayout(false)==target &&
+        writeRestoreFields(path,*target,*live,false)) {
+        Utils::modListLayoutChanged(*view);
+        reverted=ready() && self->captureMovementLayout(false)==live;
+    }
+    MOBase::reportError(reverted ? tr("Recovery failed. Original metadata verified.") :
+        tr("Recovery could not be verified. Stop editing and inspect the paired profile backup."));
+}
+
 // Snapshot exact priority IDs and the metadata that determines tree membership.
 // The new planner is intentionally limited to contiguous native priorities.
-std::optional<MovementPlan::Layout> Plugin::captureMovementLayout(bool verifyTree) const {
+std::optional<MovementPlan::Layout> Plugin::captureMovementLayout(bool verifyTree,
+    QString* reason, bool* treeMismatch) const {
     using namespace MovementPlan;
-    if (!m_modListView || !m_modListView->m_core->currentProfile() ||
-        !m_modListView->hasCollapsibleSeparators() ||
-        m_modListView->sortOrder() != Qt::AscendingOrder ||
-        m_modListView->sortColumn() != ModList::COL_PRIORITY) return std::nullopt;
-    auto profile = m_modListView->m_core->currentProfile();
+    if (reason) reason->clear();
+    if (treeMismatch) *treeMismatch = false;
+    const auto reject = [&](const QString& message, bool mismatch = false) -> std::optional<Layout> {
+        if (reason) *reason = message;
+        if (treeMismatch) *treeMismatch = mismatch;
+        return std::nullopt;
+    };
+    auto* view = m_modListView;
+    if (!view || !view->m_core || !view->m_core->currentProfile())
+        return reject(QStringLiteral("no active mod list or native profile"));
+    if (!view->hasCollapsibleSeparators())
+        return reject(QStringLiteral("collapsible separators unavailable"));
+    if (view->sortOrder() != Qt::AscendingOrder || view->sortColumn() != ModList::COL_PRIORITY)
+        return reject(QStringLiteral("not ascending Priority: actual_column=%1 priority_column=%2 sort_order=%3")
+            .arg(view->sortColumn()).arg(static_cast<int>(ModList::COL_PRIORITY)).arg(static_cast<int>(view->sortOrder())));
+    auto profile = view->m_core->currentProfile();
     Layout layout;
     bool specialTail = false;
     for (const auto& [priority, index] : profile->getAllIndexesByPriority()) {
-        if (static_cast<int>(priority) != static_cast<int>(layout.size())) return std::nullopt;
+        if (static_cast<int>(priority) != static_cast<int>(layout.size()))
+            return reject(QStringLiteral("noncontiguous native priority: index=%1 actual=%2 expected=%3")
+                .arg(static_cast<int>(index)).arg(static_cast<int>(priority)).arg(static_cast<int>(layout.size())));
         const auto mod = ModInfo::getByIndex(index);
-        if (!mod) return std::nullopt;
+        if (!mod) return reject(QStringLiteral("native mod unavailable: index=%1").arg(static_cast<int>(index)));
         const bool special = mod->hasAutomaticPriority() || mod->isBackup() || mod->isOverwrite();
         if (special) specialTail = true;
-        else if (specialTail) return std::nullopt;
+        else if (specialTail)
+            return reject(QStringLiteral("ordinary row follows special tail: index=%1 priority=%2 name=%3")
+                .arg(static_cast<int>(index)).arg(static_cast<int>(priority)).arg(mod->name()));
         const auto kind = special ? Kind::Special : mod->isSeparator() ? Kind::Separator : Kind::Mod;
         layout.push_back({static_cast<int>(index), kind,
             kind == Kind::Separator ? getNest(mod) : 0,
             kind == Kind::Separator ? getMaxSize(mod) : -1});
     }
-    if (layout.size() != static_cast<size_t>(ModInfo::getNumMods())) return std::nullopt;
-    const auto membership = owners(layout);
-    if (!membership) return std::nullopt;
+    if (layout.size() != static_cast<size_t>(ModInfo::getNumMods()))
+        return reject(QStringLiteral("native row count mismatch: priority_rows=%1 mod_count=%2")
+            .arg(static_cast<qulonglong>(layout.size())).arg(static_cast<qulonglong>(ModInfo::getNumMods())));
     if (verifyTree) {
-        auto* proxy = m_modListView->m_byPriorityProxy;
+        const auto membership = owners(layout);
+        if (!membership) {
+            // Mirror the strict planner only to identify the offending row.
+            // Never normalize or reinterpret invalid saved metadata here.
+            Hierarchy::Path<const Entry*> hierarchy(nullptr);
+            std::set<int> seen;
+            for (const auto& row : layout) {
+                if (row.id < 0 || !seen.insert(row.id).second)
+                    return reject(QStringLiteral("invalid or duplicate native id=%1").arg(row.id));
+                if (row.kind == Kind::Separator) {
+                    if (!hierarchy.accepts(row.depth) || (row.depth > 0 && row.limit < -1)) {
+                        const auto info = ModInfo::getByIndex(row.id);
+                        return reject(QStringLiteral("invalid stored separator hierarchy: id=%1 depth=%2 limit=%3 name=%4")
+                            .arg(row.id).arg(row.depth).arg(row.limit).arg(info ? info->name() : QString()));
+                    }
+                    hierarchy.separator(&row, row.depth);
+                } else if (row.kind != Kind::Special) {
+                    hierarchy.ordinaryMod([](const Entry* header) { return header->limit; });
+                }
+            }
+            return reject(QStringLiteral("stored hierarchy cannot be represented"));
+        }
+        auto* proxy = view->m_byPriorityProxy;
+        if (!proxy || (reason && (!view->m_sortProxy || view->m_sortProxy->sourceModel() != proxy)))
+            return reject(QStringLiteral("native priority tree is not the active model"));
         for (const auto& e : layout) {
             const auto found = proxy->m_IndexToItem.find(e.id);
-            if (found == proxy->m_IndexToItem.end() || !found->second->parent) return std::nullopt;
+            if (found == proxy->m_IndexToItem.end() || !found->second || !found->second->parent) {
+                const auto info = ModInfo::getByIndex(e.id);
+                return reject(QStringLiteral("native tree row or parent missing: id=%1 name=%2")
+                    .arg(e.id).arg(info ? info->name() : QString()), true);
+            }
             const auto* parent = found->second->parent;
             const int actual = parent == &proxy->m_Root ? -1 : static_cast<int>(parent->index);
-            if (actual != membership->at(e.id)) return std::nullopt;
+            if (actual != membership->at(e.id)) {
+                const auto info = ModInfo::getByIndex(e.id);
+                return reject(QStringLiteral("native tree ownership mismatch: id=%1 name=%2 expected_parent=%3 actual_parent=%4")
+                    .arg(e.id).arg(info ? info->name() : QString()).arg(membership->at(e.id)).arg(actual), true);
+            }
         }
     }
     return layout;
+}
+
+bool Plugin::setSubSeparatorsEnabled(bool enabled) {
+    auto* plugin = s_instance;
+    if (!plugin || !plugin->m_settings || !plugin->m_settings->pluginState()) return false;
+    MO2_TRACE_SCOPE("setSubSeparatorsEnabled");
+    if (plugin->m_settings->subSeparatorsEnabled() == enabled) return true;
+    MO2_TRACE(QStringLiteral("suspension request enabled=%1 profile=%2")
+        .arg(enabled ? 1 : 0).arg(plugin->m_settings->m_organizer.profilePath()));
+    auto* view = plugin->m_modListView;
+    const auto fail = [&](const QString& message) {
+        MO2_TRACE(message);
+        // A popup is currently handling a combo change. Report after it
+        // finishes, rather than reentering the popup's widget callbacks.
+        QTimer::singleShot(0, plugin, [message]() { MOBase::reportError(message); });
+        return false;
+    };
+    if (!view || !view->isEnabled() || plugin->m_restoring || plugin->m_nativeRefreshPending ||
+        s_previewDrag) return fail(tr("Finish the current operation before changing sub-separator mode."));
+    const QString path = plugin->m_settings->m_organizer.profilePath();
+    if (path.isEmpty()) return fail(tr("No active profile path. No hierarchy changes were made."));
+    QString captureReason;
+    bool treeMismatch = false;
+    auto before = plugin->captureMovementLayout(true, &captureReason, &treeMismatch);
+    if (!before) {
+        MO2_TRACE(QStringLiteral("suspension preflight rejected: %1").arg(captureReason));
+        // Retry only a stale/missing tree item when the complete raw layout
+        // itself is valid. A layout refresh does not change native priorities
+        // or separator metadata. A single retry must prove the same layout.
+        if (treeMismatch) {
+            const auto raw = plugin->captureMovementLayout(false);
+            if (raw && MovementPlan::owners(*raw) &&
+                plugin->m_settings->m_organizer.profilePath() == path &&
+                view->m_sortProxy && view->m_byPriorityProxy &&
+                view->m_sortProxy->sourceModel() == view->m_byPriorityProxy) {
+                MO2_TRACE(QStringLiteral("suspension preflight retry: refreshing verified raw layout"));
+                Utils::modListLayoutChanged(*view);
+                QString refreshedReason;
+                const auto refreshed = plugin->captureMovementLayout(true, &refreshedReason);
+                if (refreshed && *refreshed == *raw &&
+                    plugin->m_settings->m_organizer.profilePath() == path) {
+                    before = refreshed;
+                    MO2_TRACE(QStringLiteral("suspension preflight retry verified=1"));
+                } else {
+                    captureReason = refreshed ?
+                        QStringLiteral("native layout or profile changed during refresh") : refreshedReason;
+                    MO2_TRACE(QStringLiteral("suspension preflight retry verified=0 reason=%1").arg(captureReason));
+                }
+            }
+        }
+        if (!before) {
+            if (hierarchyNotice(false)!=0)
+                return fail(tr("Check the hierarchy notice in Quick Settings before switching modes. The profile is unchanged."));
+            return fail(tr("Cannot change sub-separator mode: %1. No hierarchy changes were made.").arg(captureReason));
+        }
+    }
+    if (before->empty()) return fail(tr("The active profile has no rows to checkpoint. No hierarchy changes were made."));
+    std::vector<int> headers;
+    for (const auto& row : *before)
+        if (row.kind == MovementPlan::Kind::Separator) headers.push_back(row.id);
+    auto expansion = plugin->captureExpansionState(headers);
+    std::optional<MovementPlan::Layout> expected;
+    if (enabled) {
+        const auto restored = resumeSubSeparators(path, *before);
+        if (restored) expected = restored->expected;
+        else if (plugin->m_settings->subSeparatorsEnabled()) recoverSuspendedState(path);
+    } else if (suspendSubSeparators(path, *before)) {
+        expected = SuspensionPlan::flat(*before);
+    }
+    const bool modeChanged = plugin->m_settings->subSeparatorsEnabled() == enabled;
+    if (!expected && !modeChanged) {
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+        return fail(tr("The hierarchy checkpoint could not be verified. The mode remains unchanged. Inspect the diagnostic log and retain your backup."));
+#else
+        return fail(tr("The hierarchy checkpoint could not be verified. The mode remains unchanged. Keep your backup and check that the profile is writable."));
+#endif
+    }
+    ++plugin->m_selectionEpoch;
+    expansion.epoch = plugin->m_selectionEpoch;
+    plugin->m_shiftBranchGesture.reset();
+    if (plugin->m_createdItemFocus)
+        static_cast<CreatedItemFocus*>(plugin->m_createdItemFocus.data())->cancel("sub-separator mode changed");
+    plugin->m_createdItemFocus = nullptr;
+    plugin->clearMovementHistory();
+    plugin->m_detachState = {};
+    s_previewDrag = false;
+    setPreviewOwners({});
+    s_dropPosition = {-1, -1};
+    view->m_byPriorityProxy->m_dropPosition = ModListView::OnItem;
+    Utils::modListLayoutChanged(*view);
+    QString postReason;
+    const auto after = plugin->captureMovementLayout(true, &postReason);
+    const bool verified = expected && modeChanged &&
+        plugin->m_settings->m_organizer.profilePath() == path && after == expected;
+    if (!verified) MO2_TRACE(QStringLiteral("suspension postflight rejected: %1")
+        .arg(postReason.isEmpty() ? QStringLiteral("expected layout, mode or profile mismatch") : postReason));
+    if (!verified && !enabled && plugin->m_settings->m_organizer.profilePath()==path) {
+        const auto raw=plugin->captureMovementLayout(false);
+        if (raw && MovementPlan::ids(*raw)==MovementPlan::ids(*before) &&
+            rollbackSuspension(path,*before)) {
+            Utils::modListLayoutChanged(*view);
+            [[maybe_unused]] const bool originalVerified=plugin->captureMovementLayout(true)==before;
+            MO2_TRACE(QStringLiteral("suspension disable rollback verified=%1").arg(originalVerified ? 1 : 0));
+        }
+    }
+    if (!verified && enabled && plugin->m_settings->m_organizer.profilePath()==path) {
+        const bool recovered = recoverSuspendedState(path);
+        Utils::modListLayoutChanged(*view);
+        QString recoveryReason;
+        [[maybe_unused]] const bool flatVerified = recovered &&
+            plugin->captureMovementLayout(true, &recoveryReason) == SuspensionPlan::flat(*before);
+        MO2_TRACE(QStringLiteral("suspension recovery verified=%1 reason=%2").arg(flatVerified ? 1 : 0).arg(recoveryReason));
+    }
+    if (plugin->m_settings->m_organizer.profilePath()!=path)
+        return fail(tr("The profile changed during verification. Inspect the original profile before continuing."));
+    plugin->restoreExpansionState(expansion);
+    view->viewport()->update();
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+    const auto observed = plugin->captureMovementLayout(false);
+    MO2_TRACE(QStringLiteral("suspension transition requested=%1 enabled=%2 verified=%3 priorities_unchanged=%4 history_cleared=1")
+        .arg(enabled ? 1 : 0).arg(plugin->m_settings->subSeparatorsEnabled() ? 1 : 0)
+        .arg(verified ? 1 : 0).arg(observed && MovementPlan::ids(*observed) == MovementPlan::ids(*before) ? 1 : 0));
+    if (!verified) return fail(tr("The new hierarchy could not be verified. Stop organizing this profile, retain the diagnostic log and check your backup."));
+#else
+    if (!verified) return fail(tr("The new hierarchy could not be verified. Stop organizing this profile and check your backup of modlist.txt and SubSeparator.ini."));
+#endif
+    return true;
 }
 
 std::optional<MovementPlan::Layout> Plugin::plannedLayout() {
@@ -1886,40 +3009,33 @@ static bool resolveGroupSelection(QAbstractItemModel* model, const std::vector<i
                                   QItemSelection& desired, QModelIndex* resolvedHeader = nullptr) {
     if (!model || group.empty()) return false;
     QModelIndex headerIndex;
-    for (int rootRow = 0; rootRow < model->rowCount() && !headerIndex.isValid(); ++rootRow) {
-        const auto rootIndex = model->index(rootRow, 0);
-        const auto rootId = rootIndex.data(ModList::IndexRole);
-        if (rootId.isValid() && rootId.toInt() == group.front()) {
-            headerIndex = rootIndex;
-            break;
-        }
-        for (int childRow = 0; childRow < model->rowCount(rootIndex); ++childRow) {
-            const auto childIndex = model->index(childRow, 0, rootIndex);
+    const auto findHeader = [&](auto&& visit, const QModelIndex& parentIndex, std::size_t level) -> void {
+        if (level > Hierarchy::maximumDepth || headerIndex.isValid()) return;
+        for (int rowIndex = 0; rowIndex < model->rowCount(parentIndex); ++rowIndex) {
+            const auto childIndex = model->index(rowIndex, 0, parentIndex);
             const auto childId = childIndex.data(ModList::IndexRole);
             if (childId.isValid() && childId.toInt() == group.front()) {
                 headerIndex = childIndex;
-                break;
+                return;
             }
+            if (childIndex.isValid() && model->rowCount(childIndex) > 0)
+                visit(visit, childIndex, level + 1);
+            if (headerIndex.isValid()) return;
         }
-    }
+    };
+    findHeader(findHeader, QModelIndex(), 0);
     if (!headerIndex.isValid()) return false;
     std::vector<int> actual;
-    const auto appendRow = [&](const QModelIndex& selectedIndex) {
+    const auto appendBranch = [&](auto&& visit, const QModelIndex& selectedIndex, std::size_t level) -> bool {
         const auto idValue = selectedIndex.data(ModList::IndexRole);
-        if (!selectedIndex.isValid() || !idValue.isValid()) return false;
+        if (!selectedIndex.isValid() || !idValue.isValid() || level > Hierarchy::maximumDepth + 1) return false;
         actual.push_back(idValue.toInt());
         desired.select(selectedIndex, selectedIndex);
+        for (int childRow = 0; childRow < model->rowCount(selectedIndex); ++childRow)
+            if (!visit(visit, model->index(childRow, 0, selectedIndex), level + 1)) return false;
         return true;
     };
-    if (!appendRow(headerIndex)) return false;
-    for (int childRow = 0; childRow < model->rowCount(headerIndex); ++childRow) {
-        const auto childIndex = model->index(childRow, 0, headerIndex);
-        if (!appendRow(childIndex)) return false;
-        for (int grandchildRow = 0; grandchildRow < model->rowCount(childIndex); ++grandchildRow) {
-            const auto grandchildIndex = model->index(grandchildRow, 0, childIndex);
-            if (!appendRow(grandchildIndex) || model->hasChildren(grandchildIndex)) return false;
-        }
-    }
+    if (!appendBranch(appendBranch, headerIndex, 0)) return false;
     if (actual != group) return false;
     if (resolvedHeader) *resolvedHeader = headerIndex;
     return true;
@@ -1938,12 +3054,17 @@ static std::optional<std::map<int, QPersistentModelIndex>> expansionHeaderIndexe
         if (!headerIndex.isValid() || !headerValue.isValid() || !wanted.contains(headerValue.toInt())) return true;
         return resolvedHeaders.emplace(headerValue.toInt(), QPersistentModelIndex(headerIndex)).second;
     };
-    for (int rootRow = 0; rootRow < model->rowCount(); ++rootRow) {
-        const auto rootIndex = model->index(rootRow, 0);
-        if (!addHeader(rootIndex)) return std::nullopt;
-        for (int childRow = 0; childRow < model->rowCount(rootIndex); ++childRow)
-            if (!addHeader(model->index(childRow, 0, rootIndex))) return std::nullopt;
-    }
+    const auto visitHeaders = [&](auto&& visit, const QModelIndex& parentIndex, std::size_t level) -> bool {
+        if (level > Hierarchy::maximumDepth) return true;
+        for (int rowIndex = 0; rowIndex < model->rowCount(parentIndex); ++rowIndex) {
+            const auto childIndex = model->index(rowIndex, 0, parentIndex);
+            if (!addHeader(childIndex)) return false;
+            if (childIndex.isValid() && model->rowCount(childIndex) > 0 &&
+                !visit(visit, childIndex, level + 1)) return false;
+        }
+        return true;
+    };
+    if (!visitHeaders(visitHeaders, QModelIndex(), 0)) return std::nullopt;
     return resolvedHeaders;
 }
 
@@ -1992,7 +3113,7 @@ void Plugin::restoreExpansionState(const ExpansionState& state) {
     }
     // Main headers first, then child headers. Opening a main header may invoke
     // native expansion behavior, so its children's saved states are applied last.
-    for (bool nested : {false, true}) {
+    for (std::size_t headerLevel = 0; headerLevel <= Hierarchy::maximumDepth; ++headerLevel) {
         for (const auto& [headerId, wasExpanded] : state.headers) {
             const auto& headerIndex = resolvedHeaders->at(headerId);
             if (!expansionContextMatches(state) || !headerIndex.isValid() ||
@@ -2000,7 +3121,10 @@ void Plugin::restoreExpansionState(const ExpansionState& state) {
                 MO2_TRACE(QStringLiteral("expansion restore stopped: context changed"));
                 return;
             }
-            if (headerIndex.parent().isValid() != nested) continue;
+            std::size_t actualLevel = 0;
+            for (auto ancestorIndex = headerIndex.parent(); ancestorIndex.isValid(); ancestorIndex = ancestorIndex.parent())
+                ++actualLevel;
+            if (actualLevel != headerLevel) continue;
             if (state.view->isExpanded(headerIndex) != wasExpanded)
                 state.view->setExpanded(headerIndex, wasExpanded);
         }
@@ -2030,7 +3154,7 @@ void Plugin::queueExpansionRestore(ExpansionState state) {
 std::optional<Plugin::BatchDetachExpansion> Plugin::rememberBatchDetachExpansion(
     const ExpansionState& before, const ExpansionState& after,
     const std::vector<int>& headers) const {
-    if (headers.size() < 2 || !expansionContextMatches(before) ||
+    if (headers.empty() || !expansionContextMatches(before) ||
         !expansionContextMatches(after) || before.headers.size() != headers.size() ||
         after.headers.size() != headers.size()) return std::nullopt;
     const std::set<int> wanted(headers.begin(), headers.end());
@@ -2050,7 +3174,7 @@ void Plugin::applyBatchDetachExpansion(ExpansionState& current,
     if (!remembered || !expansionContextMatches(current)) return;
     auto& source = redo ? remembered->before : remembered->after;
     auto& desired = redo ? remembered->after : remembered->before;
-    if (source.size() != desired.size() || desired.size() < 2) return;
+    if (source.size() != desired.size() || desired.empty()) return;
     const std::map<int, bool> sourceStates(source.begin(), source.end());
     const std::map<int, bool> targetStates(desired.begin(), desired.end());
     const std::map<int, bool> liveStates(current.headers.begin(), current.headers.end());
@@ -2208,11 +3332,20 @@ void Plugin::queueAdoptedSelection(const std::vector<int>& originalGroup,
 // the priority plan has succeeded. Reuse exact existing history restoration
 // on failure; never report a failed recovery as a successful history action.
 bool Plugin::applyPlannedMovement(const MovementPlan::Layout& before,
-    const MovementPlan::Layout& expected, const std::function<bool()>& move) {
+    const MovementPlan::Layout& expected, const std::function<bool()>& move,
+    bool allowTransientShallowHierarchy) {
     MO2_TRACE_SCOPE("applyPlannedMovement");
     auto* plugin = s_instance;
     if (!plugin || plugin->m_restoring || before == expected ||
         plugin->captureMovementLayout(true) != before) return false;
+    if (!plugin->m_settings->subSeparatorsEnabled() && expected != SuspensionPlan::flat(expected)) {
+        MO2_TRACE(QStringLiteral("movement blocked while sub-separators suspended"));
+        return false;
+    }
+    if (!MovementPlan::respectsDepthAdmission(before, expected, plugin->m_settings->maximumNestingDepth())) {
+        MO2_TRACE(QStringLiteral("movement blocked by configured maximum nesting depth"));
+        return false;
+    }
     const auto saved = plugin->snapshot();
     if (saved.profilePath.isEmpty()) return false;
     auto* view = plugin->m_modListView;
@@ -2246,6 +3379,12 @@ bool Plugin::applyPlannedMovement(const MovementPlan::Layout& before,
             for (const auto& e : before) original.emplace(e.id, e);
             const auto nativeState = plugin->captureMovementLayout(false);
             bool metadataIntact = nativeState.has_value() && nativeState->size() == expected.size();
+            // A guarded shallow drop may temporarily put a formerly nested
+            // header before its old parent. Exact raw priorities and unchanged
+            // per-ID metadata are still mandatory; the final tree is verified.
+            if (metadataIntact && !allowTransientShallowHierarchy &&
+                !DeepPlan::deep(before) && !DeepPlan::deep(expected))
+                metadataIntact = MovementPlan::owners(*nativeState).has_value();
             if (metadataIntact) {
                 for (const auto& e : *nativeState) {
                     const auto found = original.find(e.id);
@@ -2270,6 +3409,7 @@ bool Plugin::applyPlannedMovement(const MovementPlan::Layout& before,
             }
         }
     } catch (...) { committed = false; }
+    if (committed) recordRestorePair(saved.profilePath,before,expected);
     MO2_TRACE(QStringLiteral("planned commit verified=%1").arg(committed ? 1 : 0));
     if (committed) return true;
     bool recovered = false;
@@ -2285,6 +3425,97 @@ bool Plugin::applyPlannedMovement(const MovementPlan::Layout& before,
     return false;
 }
 
+// Experimental recursive transactions share the existing recovery gate.
+bool Plugin::applyDeepMovement(const MovementPlan::Layout& before,
+    const MovementPlan::Layout& expected, const std::vector<int>& moving) {
+    if (!s_instance || !MovementPlan::owners(expected)) return false;
+    const auto steps = DeepPlan::orderMoves(before, expected, moving);
+    if (!steps) return false;
+    auto* plugin = s_instance;
+    auto* core = plugin->m_modListView->m_core;
+    const auto profile = core->currentProfile();
+    const auto profilePath = plugin->m_settings->m_organizer.profilePath();
+    std::vector<int> headerIds, priorityMoving;
+    const std::set<int> selected(moving.begin(), moving.end());
+    for (const auto& entry : before) if (selected.contains(entry.id)) {
+        priorityMoving.push_back(entry.id);
+        if (entry.kind == MovementPlan::Kind::Separator) headerIds.push_back(entry.id);
+    }
+    const auto expansion = plugin->captureExpansionState(headerIds);
+    const auto observedSelection = plugin->selectedModIndexes();
+    const auto sameProfile = [&]() {
+        return core->currentProfile() == profile &&
+            plugin->m_settings->m_organizer.profilePath() == profilePath;
+    };
+    const bool committed = applyPlannedMovement(before, expected, [&]() {
+        auto current = before;
+        for (const auto& step : *steps) {
+            if (!sameProfile()) return false;
+            const auto next = MovementPlan::moveBefore(current, step);
+            if (!next) return false;
+            auto observed = plugin->captureMovementLayout(false);
+            if (!observed || MovementPlan::ids(*observed) != MovementPlan::ids(current)) return false;
+            const int anchorPriority = profile->getModPriority(step.anchor);
+            const auto anchorMod = ModInfo::getByIndex(step.anchor);
+            if (step.ids.size() > 1 && anchorPriority >= 0 && anchorMod &&
+                !anchorMod->hasAutomaticPriority() && !anchorMod->isBackup() && !anchorMod->isOverwrite()) {
+                const bool down = std::all_of(step.ids.begin(), step.ids.end(), [&](int id) {
+                    return profile->getModPriority(id) < anchorPriority;
+                });
+                const bool up = std::all_of(step.ids.begin(), step.ids.end(), [&](int id) {
+                    return profile->getModPriority(id) > anchorPriority;
+                });
+                if (down || up) {
+                    tryNativeBatch(plugin->m_modListView->m_byPriorityProxy->sourceModel(),
+                        profile, step.ids, step.anchor, down);
+                    observed = plugin->captureMovementLayout(false);
+                    if (!observed || !sameProfile()) return false;
+                    if (MovementPlan::ids(*observed) == MovementPlan::ids(*next)) {
+                        current = *next;
+                        continue;
+                    }
+                    // Only the selected rows may be individually repaired.
+                    const std::set<int> stepIds(step.ids.begin(), step.ids.end());
+                    auto unaffected = [&](const MovementPlan::Layout& rows) {
+                        std::vector<int> ids;
+                        for (const auto& entry : rows) if (!stepIds.contains(entry.id)) ids.push_back(entry.id);
+                        return ids;
+                    };
+                    if (unaffected(*observed) != unaffected(*next)) return false;
+                }
+            }
+            for (int id : step.ids) {
+                if (!sameProfile()) return false;
+                const int old = profile->getModPriority(id);
+                const int anchor = profile->getModPriority(step.anchor);
+                if (old < 0 || anchor < 0) return false;
+                const int target = anchor - (old < anchor ? 1 : 0);
+                if (old != target) MO2_TRACE_MOVE(profile, core->modList()->changeModPriority(id, target), id, target);
+            }
+            observed = plugin->captureMovementLayout(false);
+            if (!observed || MovementPlan::ids(*observed) != MovementPlan::ids(*next)) return false;
+            current = *next;
+        }
+        MO2_TRACE(QStringLiteral("recursive priority plan verified steps=%1").arg(static_cast<qulonglong>(steps->size())));
+        return sameProfile();
+    });
+    if (committed && !headerIds.empty()) {
+        if (plugin->expansionContextMatches(expansion)) {
+            plugin->restoreExpansionState(expansion);
+            if (MovementPlan::selectionMayContinue(observedSelection, plugin->selectedModIndexes()))
+                plugin->preserveHistorySelection(observedSelection, plugin->snapshot());
+            plugin->m_pendingBatchDetachExpansion = plugin->rememberBatchDetachExpansion(
+                expansion, plugin->captureExpansionState(headerIds), headerIds);
+            plugin->queueExpansionRestore(expansion);
+        }
+        // Existing history gate independently proves both block permutations.
+        if (MovementPlan::historyBlockMove(MovementPlan::ids(before), MovementPlan::ids(expected), priorityMoving) &&
+            MovementPlan::historyBlockMove(MovementPlan::ids(expected), MovementPlan::ids(before), priorityMoving))
+            plugin->m_pendingBatchDetachMove = priorityMoving;
+    }
+    return committed;
+}
+
 // One action can detach multiple complete groups. Each former main keeps its
 // remaining mods; selected groups become independent main separators in their
 // original relative order, immediately before the next main separator.
@@ -2296,18 +3527,42 @@ bool Plugin::detachSelectedGroup() {
     const auto indexes = selectedModIndexes();
     std::vector<int> headers;
     const int header = selectedDetachSeparator(&headers);
+    MO2_TRACE(QStringLiteral("detach selection ids=%1 headers=%2 resolved=%3")
+        .arg(Diagnostic::ids(indexes), Diagnostic::ids(headers)).arg(header));
     if (header == -2 || indexes.empty()) return false;
-    if (header < 0) return detachNormalMods(indexes, true);
+    if (header < 0) return batchNormalMods(false, true);
     const auto before = plannedLayout();
-    if (!before) return false;
+    if (!before || selectedModIndexes() != indexes) return false;
+    const auto resolved = SelectionPlan::resolve(*before, indexes, SelectionPlan::Operation::Detach);
+    if (!resolved || resolved->headers != headers) return false;
+    if (DeepPlan::deep(*before) || DeepPlan::deep(resolved->expected)) {
+        const auto moving = DeepPlan::branches(*before, headers);
+        std::vector<int> expansionIds;
+        for (const auto& entry : *before)
+            if (entry.kind == MovementPlan::Kind::Separator) expansionIds.push_back(entry.id);
+        auto expansion = captureExpansionState(expansionIds);
+        if (!applyDeepMovement(*before, resolved->expected, moving)) return false;
+        if (expansionContextMatches(expansion)) {
+            restoreExpansionState(expansion);
+            m_pendingBatchDetachExpansion = rememberBatchDetachExpansion(
+                expansion, captureExpansionState(expansionIds), expansionIds);
+        }
+        if (MovementPlan::selectionMayContinue(indexes, selectedModIndexes()))
+            preserveHistorySelection(indexes, snapshot());
+        MO2_TRACE(QStringLiteral("recursive detach verified headers=%1").arg(Diagnostic::ids(headers)));
+        return true;
+    }
     const auto plan = MovementPlan::detach(*before, headers);
-    if (!plan) return false;
+    if (!plan || plan->expected != resolved->expected) return false;
+    MO2_TRACE(QStringLiteral("context detach headers=%1 ignored=%2 effective=%3")
+        .arg(Diagnostic::ids(headers), Diagnostic::ids(resolved->ignoredRows),
+             Diagnostic::ids(resolved->effectiveRows)));
     auto* core = m_modListView->m_core;
     auto profile = core->currentProfile();
     auto* model = m_modListView->m_byPriorityProxy->sourceModel();
     const auto profilePath = m_settings->m_organizer.profilePath();
     MO2_TRACE(QStringLiteral("separator detach headers=%1 batches=%2").arg(Diagnostic::ids(headers)).arg(static_cast<qulonglong>(plan->moves.size())));
-    const auto detachExpansionBefore = headers.size() > 1 ? captureExpansionState(headers) : ExpansionState{};
+    const auto detachExpansionBefore = captureExpansionState(headers);
     const bool committed = applyPlannedMovement(*before, plan->expected, [&]() {
         auto current = *before;
         auto sameProfile = [&]() { return core->currentProfile() == profile && m_settings->m_organizer.profilePath() == profilePath; };
@@ -2366,6 +3621,8 @@ bool Plugin::detachSelectedGroup() {
         m_pendingBatchDetachMove = MovementPlan::historyDetachBlock(
             MovementPlan::ids(*before), MovementPlan::ids(plan->expected), plan->moves);
         if (m_pendingBatchDetachMove.empty()) m_pendingBatchDetachSequence = plan->moves;
+    }
+    if (committed) {
         const auto detachExpansionAfter = captureExpansionState(headers);
         m_pendingBatchDetachExpansion = rememberBatchDetachExpansion(
             detachExpansionBefore, detachExpansionAfter, headers);
@@ -2374,6 +3631,11 @@ bool Plugin::detachSelectedGroup() {
                 .arg(Diagnostic::pairs(m_pendingBatchDetachExpansion->before),
                      Diagnostic::pairs(m_pendingBatchDetachExpansion->after)));
         }
+    }
+    if (committed && !resolved->ignoredRows.empty()) {
+        const auto observed = selectedModIndexes();
+        if (MovementPlan::selectionMayContinue(indexes, observed))
+            preserveHistorySelection(indexes, snapshot());
     }
     return committed;
 }
@@ -2433,7 +3695,21 @@ bool Plugin::restore(const Snapshot& state, const std::vector<int>* adoptionMove
  if (contiguous && adoptionMove && !adoptionMove->empty() &&
      current.depths.size() == state.depths.size() && m_modListView->hasCollapsibleSeparators() &&
      m_modListView->sortOrder() == Qt::AscendingOrder && m_modListView->sortColumn() == ModList::COL_PRIORITY) {
-  const auto step = MovementPlan::historyBlockMove(current.order, state.order, *adoptionMove);
+  auto step = MovementPlan::historyBlockMove(current.order, state.order, *adoptionMove);
+  if (step && step->anchor == current.order.back()) {
+   const auto successor = ModInfo::getByIndex(step->anchor);
+   if (successor && successor->isOverwrite() &&
+       std::all_of(adoptionMove->begin(), adoptionMove->end(), [](int id) {
+        const auto mod = ModInfo::getByIndex(id);
+        return mod && !mod->hasAutomaticPriority() && !mod->isBackup() && !mod->isOverwrite();
+       })) {
+    step = MovementPlan::historyTailRotation(current.order, state.order, *adoptionMove, step->anchor);
+    if (step) {
+     MO2_TRACE(QStringLiteral("history tail rotation anchor=%1 displaced=%2")
+        .arg(step->anchor).arg(static_cast<qulonglong>(step->ids.size())));
+    }
+   }
+  }
   if (step) {
    const auto anchorMod = ModInfo::getByIndex(step->anchor);
    const bool regular = anchorMod && !anchorMod->hasAutomaticPriority() &&
@@ -2594,6 +3870,190 @@ bool Plugin::restore(const Snapshot& state, const std::vector<int>* adoptionMove
  return restored == state;
 }
 
+// A numeric ModInfo index is not a stable identity across installation.
+// Capture exact names and native kinds for this entire history generation.
+std::optional<Plugin::HistoryIdentities> Plugin::historyIdentities(const Snapshot& state) const {
+    HistoryIdentities identities;
+    std::set<QString> names;
+    for (int id : state.order) {
+        if (id < 0 || static_cast<unsigned>(id) >= ModInfo::getNumMods()) return std::nullopt;
+        const auto mod = ModInfo::getByIndex(id);
+        if (!mod || mod->name().isEmpty() || !names.insert(mod->name()).second) return std::nullopt;
+        const bool special = mod->hasAutomaticPriority() || mod->isBackup() || mod->isOverwrite();
+        const auto kind = special ? MovementPlan::Kind::Special :
+            mod->isSeparator() ? MovementPlan::Kind::Separator : MovementPlan::Kind::Mod;
+        if (!identities.emplace(id, std::make_pair(mod->name(), kind)).second) return std::nullopt;
+    }
+    return identities;
+}
+
+void Plugin::clearMovementHistory() {
+    m_undo.clear();
+    m_redo.clear();
+    m_historyIdentities.clear();
+}
+
+// Rebase the complete Undo/Redo chain in memory only. No native movement,
+// filesystem deletion or separator metadata write occurs here. A mismatch
+// which is not a provable addition (or index-only renumbering) invalidates
+// history rather than letting a stale entry touch a different mod.
+bool Plugin::reconcileMovementHistory() {
+    if (m_undo.empty() && m_redo.empty()) { m_historyIdentities.clear(); return true; }
+    const auto current = snapshot();
+    const auto identities = historyIdentities(current);
+    const auto& expected = !m_undo.empty() ? m_undo.back().after : m_redo.back().before;
+    const auto reject = [this]() {
+        MO2_TRACE(QStringLiteral("history reconciliation rejected: unverified external change"));
+        clearMovementHistory();
+        m_detachState = {};
+        return false;
+    };
+    if (!identities || m_historyIdentities.empty() || current.profilePath.isEmpty() ||
+        current.profilePath != expected.profilePath) return reject();
+    if (!m_undo.empty() && !m_redo.empty() && m_undo.back().after != m_redo.back().before)
+        return reject();
+    if (*identities == m_historyIdentities && current == expected) return true;
+    // Do not burn valid history just because an alternate sort/filter is
+    // active. A supported priority-tree context is needed for reconciliation.
+    if (!m_modListView || !m_modListView->hasCollapsibleSeparators() ||
+        m_modListView->sortOrder() != Qt::AscendingOrder ||
+        m_modListView->sortColumn() != ModList::COL_PRIORITY) return false;
+    const auto live = captureMovementLayout(true);
+    if (!live) return reject();
+
+    std::map<QString, int> byName;
+    for (const auto& [id, identity] : *identities) byName.emplace(identity.first, id);
+    std::map<int, int> remap;
+    for (const auto& [id, identity] : m_historyIdentities) {
+        const auto found = byName.find(identity.first);
+        if (found == byName.end() || identities->at(found->second).second != identity.second)
+            return reject();
+        remap.emplace(id, found->second);
+    }
+    const auto remappedLayout = [&](const Snapshot& state) -> std::optional<MovementPlan::Layout> {
+        if (state.profilePath != current.profilePath || state.order.size() != remap.size()) return std::nullopt;
+        const std::map<int, int> depths(state.depths.begin(), state.depths.end());
+        const std::map<int, int> limits(state.sizes.begin(), state.sizes.end());
+        MovementPlan::Layout result;
+        std::set<int> seen;
+        for (int id : state.order) {
+            const auto key = remap.find(id);
+            if (key == remap.end() || !seen.insert(id).second) return std::nullopt;
+            const auto kind = m_historyIdentities.at(id).second;
+            if (kind == MovementPlan::Kind::Separator) {
+                if (!depths.contains(id) || !limits.contains(id)) return std::nullopt;
+                result.push_back({key->second, kind, depths.at(id), limits.at(id)});
+            } else result.push_back({key->second, kind, 0, -1});
+        }
+        return result;
+    };
+    const auto baseline = remappedLayout(expected);
+    if (!baseline || !HistoryPlan::compatible(*baseline, *live)) return reject();
+    for (std::size_t i = 1; i < m_undo.size(); ++i)
+        if (m_undo[i-1].after != m_undo[i].before) return reject();
+    for (std::size_t i = 1; i < m_redo.size(); ++i)
+        if (m_redo[i-1].before != m_redo[i].after) return reject();
+
+    const auto extendState = [&](const Snapshot& state) -> std::optional<Snapshot> {
+        const auto original = remappedLayout(state);
+        if (!original) return std::nullopt;
+        const auto plan = HistoryPlan::extend(*baseline, *live, *original);
+        if (!plan) return std::nullopt;
+        Snapshot output;
+        output.profilePath = current.profilePath;
+        output.order = MovementPlan::ids(*plan);
+        for (const auto& e : *plan) if (e.kind == MovementPlan::Kind::Separator) {
+            output.depths.emplace_back(e.id, e.depth);
+            output.sizes.emplace_back(e.id, e.limit);
+        }
+        // Old detachment sessions reference prior membership/indexes.
+        // Start a fresh session, without changing any persisted settings.
+        return output;
+    };
+    auto undo = m_undo;
+    auto redo = m_redo;
+    const auto rebase = [&](std::vector<HistoryEntry>& entries) {
+        std::size_t retainedFrom = entries.size();
+        // Retain a contiguous, reachable sequence nearest the current state.
+        // If an older operation cannot represent a new item's owner, discard
+        // only that operation and everything beyond it in that direction.
+        for (std::size_t i = entries.size(); i > 0; --i) {
+            auto& entry = entries[i - 1];
+            auto before = extendState(entry.before);
+            auto after = extendState(entry.after);
+            if (!before || !after) break;
+            // Prior fast-move and full-group selection proofs belong to the
+            // old universe. Use ordinary verified restoration and explicit
+            // current selection rather than replaying a stale group hint.
+            // The old expansion record is value-only, unlike movement hints.
+            // Carry it across a verified identity remap, never onto a new row.
+            std::optional<BatchDetachExpansion> expansion;
+            if (entry.batchDetachExpansion) {
+                auto saved = *entry.batchDetachExpansion;
+                const auto remapHeaders = [&](auto& states) {
+                    std::set<int> seen;
+                    for (auto& [id, expanded] : states) {
+                        (void)expanded;
+                        const auto found = remap.find(id);
+                        if (found == remap.end() ||
+                            m_historyIdentities.at(id).second != MovementPlan::Kind::Separator ||
+                            !seen.insert(found->second).second) return false;
+                        id = found->second;
+                    }
+                    return !states.empty();
+                };
+                if (remapHeaders(saved.before) && remapHeaders(saved.after))
+                    expansion = std::move(saved);
+            }
+            entry = HistoryEntry{};
+            entry.batchDetachExpansion = std::move(expansion);
+            entry.before = std::move(*before);
+            entry.after = std::move(*after);
+            entry.reconciled = true;
+            retainedFrom = i - 1;
+        }
+        entries.erase(entries.begin(), entries.begin() +
+            static_cast<std::vector<HistoryEntry>::difference_type>(retainedFrom));
+        std::erase_if(entries, [](const auto& entry) { return entry.before == entry.after; });
+    };
+    rebase(undo);
+    rebase(redo);
+    Snapshot liveState = current;
+    liveState.detachOrders.clear();
+    if ((!undo.empty() && undo.back().after != liveState) ||
+        (!redo.empty() && redo.back().before != liveState)) return reject();
+    const auto added = identities->size() - m_historyIdentities.size();
+    MO2_TRACE(QStringLiteral("history reconciliation verified added=%1 undo=%2 redo=%3")
+        .arg(static_cast<qulonglong>(added)).arg(static_cast<qulonglong>(undo.size()))
+        .arg(static_cast<qulonglong>(redo.size())));
+    (void)added;
+    m_undo = std::move(undo);
+    m_redo = std::move(redo);
+    m_historyIdentities = *identities;
+    m_detachState = std::move(liveState);
+    return true;
+}
+
+// Reconciled entries have no stale fast-move hints. Verify the actual
+// rebuilt priority tree and restore the current checkpoint if replay fails.
+bool Plugin::restoreReconciledHistory(const Snapshot& target, const Snapshot& fallback) {
+    if (!captureMovementLayout(true)) return false;
+    bool committed = false;
+    try {
+        committed = restore(target) && captureMovementLayout(true).has_value();
+    } catch (...) { committed = false; }
+    if (committed) return true;
+    bool recovered = false;
+    try {
+        recovered = (snapshot() == fallback || restore(fallback)) && captureMovementLayout(true).has_value();
+    } catch (...) { recovered = false; }
+    clearMovementHistory();
+    MO2_TRACE(QStringLiteral("history reconciliation replay recovery=%1").arg(recovered ? 1 : 0));
+    if (!recovered)
+        MOBase::reportError(tr("MO2 Essentials could not verify Undo/Redo recovery. Stop organizing this profile and restore your backup before continuing."));
+    return false;
+}
+
 void Plugin::appendHistory(const Snapshot& before, const Snapshot& after) {
  if (before.order.empty() || after.order.empty() || before.profilePath.isEmpty() || before.profilePath != after.profilePath) return;
  if (before == after) return;
@@ -2616,7 +4076,7 @@ void Plugin::appendHistory(const Snapshot& before, const Snapshot& after) {
     m_pendingBatchDetachSequence.clear();
  if (!m_pendingBatchDetachSequence.empty())
     MO2_TRACE(QStringLiteral("history multi detach queued blocks=%1").arg(static_cast<qulonglong>(m_pendingBatchDetachSequence.size())));
- m_undo.push_back({before, after, std::move(m_pendingAdoptionSelection), std::move(m_pendingAdoptionMove), std::move(m_pendingGroupMove), std::nullopt, m_pendingBatchNest, std::move(m_pendingBatchDetachExpansion), std::move(m_pendingBatchDetachMove), std::move(m_pendingBatchDetachSequence)});
+ m_undo.push_back({before, after, std::move(m_pendingAdoptionSelection), std::move(m_pendingAdoptionMove), std::move(m_pendingGroupMove), std::nullopt, m_pendingBatchNest, std::move(m_pendingBatchDetachExpansion), std::move(m_pendingBatchDetachMove), std::move(m_pendingBatchDetachSequence), false});
  m_redo.clear();
 }
 
@@ -2634,7 +4094,7 @@ void Plugin::queueGroupMove(const std::vector<int>& group) {
     for (auto groupId : group) {
         if (groupId == group.front()) continue;
         const auto childMod = ModInfo::getByIndex(groupId);
-        if (childMod && childMod->isSeparator() && getNest(childMod) == 1)
+        if (childMod && childMod->isSeparator() && getNest(childMod) > 0)
             headerIds.push_back(groupId);
     }
     if (headerIds.size() < 2) return;
@@ -2691,7 +4151,7 @@ void Plugin::queuePartialMainExpansion(const std::vector<int>& group, const std:
     for (int groupId : group) {
         if (groupId == group.front()) continue;
         const auto childMod = ModInfo::getByIndex(groupId);
-        if (childMod && childMod->isSeparator() && getNest(childMod) == 1) {
+        if (childMod && childMod->isSeparator() && getNest(childMod) > 0) {
             headerIds.push_back(groupId);
             if (movingIds.contains(groupId)) movingNestedHeader = true;
         }
@@ -2708,6 +4168,7 @@ void Plugin::queuePartialMainExpansion(const std::vector<int>& group, const std:
 bool Plugin::recordMovement(bool track, const std::function<bool()>& operation) {
  auto* plugin = s_instance;
  if (!track || !plugin || plugin->m_restoring) return operation();
+ if (!plugin->reconcileMovementHistory()) plugin->clearMovementHistory();
  ++plugin->m_selectionEpoch;
  plugin->m_pendingBatchNest = false;
  plugin->m_pendingBatchDetachExpansion.reset();
@@ -2723,6 +4184,7 @@ bool Plugin::recordMovement(bool track, const std::function<bool()>& operation) 
  plugin->m_pendingPartialExpansionMove.clear();
  MO2_TRACE_SCOPE("recordMovement");
  const auto before = plugin->snapshot();
+ const auto beforeIdentities = plugin->historyIdentities(before);
  MO2_TRACE(QStringLiteral("before order=%1 depths=%2 sizes=%3").arg(Diagnostic::ids(before.order)).arg(Diagnostic::pairs(before.depths)).arg(Diagnostic::pairs(before.sizes)));
 #ifdef MO2_ESSENTIALS_DIAGNOSTIC
  // Log the ID/name mapping once per recorded action, not per native move.
@@ -2739,7 +4201,7 @@ bool Plugin::recordMovement(bool track, const std::function<bool()>& operation) 
  MO2_TRACE(QStringLiteral("after result=%1 order=%2 depths=%3 sizes=%4").arg(result ? 1 : 0).arg(Diagnostic::ids(after.order)).arg(Diagnostic::pairs(after.depths)).arg(Diagnostic::pairs(after.sizes)));
  plugin->m_detachState = after;
  if (plugin->m_plannedRecoveryFailed) {
-  plugin->m_undo.clear(); plugin->m_redo.clear();
+  plugin->clearMovementHistory();
   plugin->m_plannedRecoveryFailed = false;
  } else {
   const auto& movingGroup = plugin->m_pendingGroupMove;
@@ -2772,7 +4234,41 @@ bool Plugin::recordMovement(bool track, const std::function<bool()>& operation) 
           MO2_TRACE(QStringLiteral("partial main expansion skipped: unverified movement"));
       }
   }
-  plugin->appendHistory(before, after);
+  const auto afterIdentities = plugin->historyIdentities(after);
+  if (beforeIdentities && afterIdentities && *beforeIdentities == *afterIdentities &&
+      before.profilePath == after.profilePath) {
+      plugin->m_historyIdentities = *afterIdentities;
+      plugin->appendHistory(before, after);
+      if (before != after && !plugin->m_undo.empty()) {
+          const auto& entry = plugin->m_undo.back();
+          if (entry.batchDetachExpansion && entry.batchDetachExpansion->after.size() == 1 &&
+              entry.before == before && entry.after == after) {
+              const int header = entry.batchDetachExpansion->after.front().first;
+              const auto captured = plugin->captureExpansionState({header});
+              // Native refresh can settle the detached main's expansion after
+              // the synchronous commit. Record that settled state before a
+              // later, genuine manual override can occur.
+              QTimer::singleShot(0, plugin, [plugin, captured, before, after, header]() {
+                  if (!plugin->expansionContextMatches(captured) ||
+                      plugin->m_undo.empty() || plugin->snapshot() != after) return;
+                  auto& latest = plugin->m_undo.back();
+                  if (latest.before != before || latest.after != after ||
+                      !latest.batchDetachExpansion ||
+                      latest.batchDetachExpansion->after.size() != 1 ||
+                      latest.batchDetachExpansion->after.front().first != header) return;
+                  const auto settled = plugin->captureExpansionState({header});
+                  if (settled.headers.size() != 1 || settled.headers.front().first != header) return;
+                  latest.batchDetachExpansion->after = settled.headers;
+                  MO2_TRACE(QStringLiteral("single detach expansion settled=%1")
+                      .arg(Diagnostic::pairs(settled.headers)));
+              });
+          }
+      }
+  } else {
+      // A change to the mod set is not itself an undoable movement.
+      // Reconcile existing history lazily once native creation has settled.
+      MO2_TRACE(QStringLiteral("history skipped recording: mod identities changed"));
+  }
  }
  plugin->m_pendingBatchNest = false;
  plugin->m_pendingBatchDetachExpansion.reset();
@@ -2790,6 +4286,7 @@ bool Plugin::recordMovement(bool track, const std::function<bool()>& operation) 
 }
 
 bool Plugin::recordAction(bool (Plugin::*operation)()) {
+ if (!m_settings || !m_settings->subSeparatorsEnabled()) return false;
  return recordMovement(true, [this, operation]() { return (this->*operation)(); });
 }
 
@@ -2882,15 +4379,15 @@ void Plugin::preserveHistorySelection(const std::vector<int>& ids, const Snapsho
 bool Plugin::undoAction() {
  ++m_selectionEpoch;
  MO2_TRACE_SCOPE("undoAction");
- if (m_undo.empty()) return false;
+ if (!reconcileMovementHistory() || m_undo.empty()) return false;
  auto entry = m_undo.back();
  const auto current = snapshot();
  if (!(current == entry.after)) {
-  m_undo.clear(); m_redo.clear(); return false;
+  clearMovementHistory(); return false;
  }
  // Full groups follow membership. Partial selections with the receiving
  // header selected lose only the adopted members displaced by this Undo.
- // Capture current expansion preferences; batch detachment alone uses saved header states.
+ // Capture current expansion preferences; explicit detachment uses saved header states.
  std::vector<int> headerIds;
  for (const auto& depthEntry : current.depths) headerIds.push_back(depthEntry.first);
  auto expansion = captureExpansionState(headerIds);
@@ -2909,11 +4406,13 @@ bool Plugin::undoAction() {
  const auto* fastMove = adoptionHistory ? &entry.adoptionMove :
      (!entry.groupMove.empty() ? &entry.groupMove :
       (entry.batchDetachMove.empty() ? nullptr : &entry.batchDetachMove));
- if (!restore(entry.before, fastMove, &entry.batchDetachSequence)) return false;
+ if (entry.reconciled) {
+  if (!restoreReconciledHistory(entry.before, current)) return false;
+ } else if (!restore(entry.before, fastMove, &entry.batchDetachSequence)) return false;
  m_undo.pop_back(); m_redo.push_back(entry);
  m_redo.back().partialRedoSelection.reset();
  MO2_TRACE(QStringLiteral("history selection after native ids=%1").arg(Diagnostic::ids(selectedModIndexes())));
- if ((adoptionHistory || !entry.groupMove.empty() || entry.batchNest) && validSelection && epoch == m_selectionEpoch && view && model && selectionModel &&
+ if ((adoptionHistory || !entry.groupMove.empty() || entry.batchNest || entry.reconciled) && validSelection && epoch == m_selectionEpoch && view && model && selectionModel &&
      m_modListView == view.data() && view->model() == model.data() && view->selectionModel() == selectionModel.data()) {
   if (follow) reconcileHistorySelection(entry, false);
   else {
@@ -2942,7 +4441,7 @@ bool Plugin::undoAction() {
          .arg(Diagnostic::ids(m_redo.back().partialRedoSelection->after)));
    }
   }
- } else if (adoptionHistory || !entry.groupMove.empty() || entry.batchNest) {
+ } else if (adoptionHistory || !entry.groupMove.empty() || entry.batchNest || entry.reconciled) {
   MO2_TRACE(QStringLiteral("history selection skipped: stale context or unresolved preselection"));
  }
  // Preserve view state after all organizational and selection work. Recheck
@@ -2957,15 +4456,15 @@ bool Plugin::undoAction() {
 bool Plugin::redoAction() {
  ++m_selectionEpoch;
  MO2_TRACE_SCOPE("redoAction");
- if (m_redo.empty()) return false;
+ if (!reconcileMovementHistory() || m_redo.empty()) return false;
  auto entry = m_redo.back();
  const auto current = snapshot();
  if (!(current == entry.before)) {
-  m_undo.clear(); m_redo.clear(); return false;
+  clearMovementHistory(); return false;
  }
  // A matching remembered partial Undo takes precedence over full-group follow.
  // A changed selection uses the ordinary manual/full selection rules.
- // Capture current expansion preferences; batch detachment alone uses saved header states.
+ // Capture current expansion preferences; explicit detachment uses saved header states.
  std::vector<int> headerIds;
  for (const auto& depthEntry : current.depths) headerIds.push_back(depthEntry.first);
  auto expansion = captureExpansionState(headerIds);
@@ -2985,11 +4484,13 @@ bool Plugin::redoAction() {
  const auto* fastMove = adoptionHistory ? &entry.adoptionMove :
      (!entry.groupMove.empty() ? &entry.groupMove :
       (entry.batchDetachMove.empty() ? nullptr : &entry.batchDetachMove));
- if (!restore(entry.after, fastMove, &entry.batchDetachSequence)) return false;
+ if (entry.reconciled) {
+  if (!restoreReconciledHistory(entry.after, current)) return false;
+ } else if (!restore(entry.after, fastMove, &entry.batchDetachSequence)) return false;
  m_redo.pop_back(); m_undo.push_back(entry);
  m_undo.back().partialRedoSelection.reset();
  MO2_TRACE(QStringLiteral("history selection after native ids=%1").arg(Diagnostic::ids(selectedModIndexes())));
- if ((adoptionHistory || !entry.groupMove.empty() || entry.batchNest) && validSelection && epoch == m_selectionEpoch && view && model && selectionModel &&
+ if ((adoptionHistory || !entry.groupMove.empty() || entry.batchNest || entry.reconciled) && validSelection && epoch == m_selectionEpoch && view && model && selectionModel &&
      m_modListView == view.data() && view->model() == model.data() && view->selectionModel() == selectionModel.data()) {
   if (follow) reconcileHistorySelection(entry, true);
   else if (remembered && entry.adoption) {
@@ -3000,7 +4501,7 @@ bool Plugin::redoAction() {
         .arg(Diagnostic::ids(*remembered)).arg(Diagnostic::ids(selectedModIndexes())));
    } else preserveHistorySelection(selectionBefore, entry.after);
   } else preserveHistorySelection(selectionBefore, entry.after);
- } else if (adoptionHistory || !entry.groupMove.empty() || entry.batchNest) {
+ } else if (adoptionHistory || !entry.groupMove.empty() || entry.batchNest || entry.reconciled) {
   MO2_TRACE(QStringLiteral("history selection skipped: stale context or unresolved preselection"));
  }
  // Preserve view state after all organizational and selection work. Recheck
@@ -3070,6 +4571,16 @@ std::optional<QPoint> Plugin::separatorDropPosition(const QDropEvent& event) con
             canNest = false;
     }
     if (!hasSeparator) return std::nullopt;
+    if constexpr (Hierarchy::liveDepth > 1) {
+        if (m_settings->directSeparatorNesting() && (idx.flags() & Qt::ItemIsDropEnabled)) {
+            const auto layout = captureMovementLayout(true);
+            if (layout) {
+                const std::vector<int> dragged(rows.begin(), rows.end());
+                const auto plan = DeepPlan::relocate(*layout, dragged, targetId, -1, true);
+                if (DeepPlan::deep(*layout) || (plan && DeepPlan::deep(*plan))) canNest = plan.has_value();
+            }
+        }
+    }
     const auto offset = DropZones::snappedOffset(pos.y() - rect.top(), rect.height(), canNest);
     if (!offset) return std::nullopt;
     const QPoint snapped(pos.x(), rect.top() + *offset);
@@ -3078,10 +4589,106 @@ std::optional<QPoint> Plugin::separatorDropPosition(const QDropEvent& event) con
     return snapped;
 }
 
+namespace {
+// The hooked visualRect uses the actual rendered zero-indent branch gutter,
+// including the custom sub-separator offset. Native positive indentation
+// places the branch immediately before the name cell (RTL mirrored).
+QModelIndex shiftBranchAt(ModListView& view, const QPoint& pos) {
+    if (!view.hasCollapsibleSeparators() ||
+        (view.indentation() > 0 && !view.itemsExpandable()) ||
+        view.sortOrder() != Qt::AscendingOrder || view.sortColumn() != ModList::COL_PRIORITY ||
+        !view.viewport()->rect().contains(pos)) return {};
+    const auto index = view.indexAt(pos);
+    if (!index.isValid() || index.column() != ModList::COL_NAME ||
+        !view.model()->hasChildren(index) ||
+        (view.indentation() > 0 && !view.rootIsDecorated() && !index.parent().isValid())) return {};
+    const auto identity = index.data(ModList::IndexRole);
+    if (!identity.isValid()) return {};
+    const auto info = ModInfo::getByIndex(identity.toUInt());
+    if (!info || !info->isSeparator()) return {};
+    const auto rect = view.visualRect(index);
+    if (!rect.isValid()) return {};
+    const int width = view.indentation() == 0 ? rect.height() : view.indentation();
+    if (width <= 0) return {};
+    const bool mirrored = view.indentation() > 0 && view.layoutDirection() == Qt::RightToLeft;
+    const QRect branch(mirrored ? rect.right() + 1 : rect.left() - width,
+        rect.top(), width, rect.height());
+    return branch.contains(pos) ? index : QModelIndex{};
+}
+
+// Precollect branch identities in preorder; expand parents first and
+// collapse descendants first. This works even for hidden descendants and
+// is not specific to today's one-sub-separator depth limit.
+void setBranchHierarchyExpanded(ModListView& view, const QModelIndex& root, bool expand) {
+    if (!root.isValid() || root.model() != view.model()) return;
+    const auto guardedModel = QPointer<QAbstractItemModel>(view.model());
+    std::vector<QPersistentModelIndex> headers;
+    std::vector<QModelIndex> pending{root};
+    while (!pending.empty()) {
+        const auto index = pending.back();
+        pending.pop_back();
+        if (!index.isValid() || !guardedModel->hasChildren(index)) continue;
+        const auto value = index.data(ModList::IndexRole);
+        if (!value.isValid()) continue;
+        const auto info = ModInfo::getByIndex(value.toUInt());
+        if (!info || !info->isSeparator()) continue;
+        headers.emplace_back(index);
+        for (int row = guardedModel->rowCount(index); row > 0; --row) {
+            const auto child = guardedModel->index(row - 1, 0, index);
+            if (guardedModel->hasChildren(child)) pending.push_back(child);
+        }
+    }
+    if (!expand) std::reverse(headers.begin(), headers.end());
+    const bool updates = view.updatesEnabled();
+    if (updates) view.setUpdatesEnabled(false);
+    for (const auto& index : headers) {
+        if (!guardedModel || guardedModel.data() != view.model() || !index.isValid()) break;
+        if (view.isExpanded(index) != expand) view.setExpanded(index, expand);
+    }
+    if (updates) view.setUpdatesEnabled(true);
+    MO2_TRACE(QStringLiteral("shift branch hierarchy expanded=%1 headers=%2")
+        .arg(expand ? 1 : 0).arg(static_cast<qulonglong>(headers.size())));
+}
+}
+
 bool Plugin::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::KeyPress)
+    if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::KeyPress) {
+        // The application observer preserves blocked refresh input; the
+        // view filter must not independently invalidate that same repair.
+        if (m_createdItemFocus && !m_modListView->window()->isEnabled()) return false;
         ++m_selectionEpoch;
+    }
     if (watched == m_modListView->viewport()) {
+        // A claimed arrow gesture never reaches the native press/release
+        // handlers, so it cannot change selection or the Shift range anchor.
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
+            m_shiftBranchGesture.reset();
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (m_settings && m_settings->pluginState() && mouse->button() == Qt::LeftButton &&
+                mouse->modifiers() == Qt::ShiftModifier) {
+                const auto index = shiftBranchAt(*m_modListView, mouse->pos());
+                const auto profilePath = m_settings->m_organizer.profilePath();
+                if (index.isValid() && !profilePath.isEmpty()) {
+                    m_shiftBranchGesture = ShiftBranchGesture{QPersistentModelIndex(index), profilePath, m_selectionEpoch};
+                    return true;
+                }
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease && m_shiftBranchGesture) {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() == Qt::LeftButton) {
+                const auto gesture = *m_shiftBranchGesture;
+                m_shiftBranchGesture.reset();
+                if (m_settings && m_settings->pluginState() && gesture.epoch == m_selectionEpoch &&
+                    m_settings->m_organizer.profilePath() == gesture.profilePath &&
+                    mouse->modifiers() == Qt::ShiftModifier && gesture.index.isValid() &&
+                    shiftBranchAt(*m_modListView, mouse->pos()) == QModelIndex(gesture.index)) {
+                    setBranchHierarchyExpanded(*m_modListView, gesture.index,
+                        !m_modListView->isExpanded(gesture.index));
+                }
+                return true;
+            }
+        }
+        if (event->type() == QEvent::Hide) m_shiftBranchGesture.reset();
         switch (event->type()) {
         case QEvent::DragEnter:
             s_previewDrag = true;
@@ -3197,15 +4804,166 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
 			if (!redo.isEmpty() && redo[0] == pressed) return redoAction();
 		}
 		return handleSeparatorDialogOpen(*m_modListView, key);
-	} else if (event->type() == QEvent::ChildAdded) {
-		// If the mod is seprator, change the text "Create separator above" to "Create separator inside".
-		auto child = static_cast<QChildEvent*>(event)->child();
-		QTimer::singleShot(0, this, [this, guarded = QPointer<QObject>(child)]() {
-            auto* child = guarded.data();
-            if (!child) return;
-			if (strcmp(child->metaObject()->className(), "ModListContextMenu") != 0)
-				return;
-			auto contextMenu = static_cast<ModListContextMenu*>(child);
+	}
+	return false;
+}
+
+// Only a single real header in the supported native priority tree is a
+// creation context. Never repurpose the host's separator creation action.
+int Plugin::contextCreationTarget() const {
+    auto* view = m_modListView;
+    if (!m_settings || !m_settings->subSeparatorsEnabled() || !m_settings->pluginState() || !view || !view->isEnabled() ||
+        m_restoring || !view->hasCollapsibleSeparators() ||
+        view->sortOrder() != Qt::AscendingOrder || view->sortColumn() != ModList::COL_PRIORITY ||
+        !view->model() || !view->selectionModel() || !view->m_core->currentProfile()) return -1;
+    const auto rows = selectedModIndexes();
+    if (rows.size() != 1) return -1;
+    const auto current = view->currentIndex();
+    const auto value = current.data(ModList::IndexRole);
+    if (!current.isValid() || !value.isValid() || value.toInt() != rows.front()) return -1;
+    const int id = rows.front();
+    if (id < 0 || static_cast<unsigned>(id) >= ModInfo::getNumMods()) return -1;
+    const auto mod = ModInfo::getByIndex(id);
+    if (!mod || !mod->isSeparator()) return -1;
+    auto* proxy = view->m_byPriorityProxy;
+    const auto found = proxy->m_IndexToItem.find(id);
+    if (found == proxy->m_IndexToItem.end() || !found->second->parent) return -1;
+    const auto* parent = found->second->parent;
+    const int depth = getNest(mod);
+    if (depth == 0 && parent == &proxy->m_Root) return id;
+    if (depth > 0 && depth <= static_cast<int>(Hierarchy::liveDepth) &&
+        parent != &proxy->m_Root && parent->mod && parent->mod->isSeparator() &&
+        getNest(parent->mod) == depth - 1) return id;
+    return -1;
+}
+
+void Plugin::createContextSubSeparator(const QString& targetName, const QString& profilePath, bool below) {
+    MO2_TRACE_SCOPE("createContextSubSeparator");
+    const auto view = QPointer<ModListView>(m_modListView);
+    if (!view || profilePath.isEmpty()) return;
+    auto* core = view->m_core;
+    const auto profile = core->currentProfile();
+    const auto sameProfile = [&]() {
+        return view && m_modListView == view.data() && m_settings && m_settings->pluginState() &&
+            profile && core->currentProfile() == profile &&
+            m_settings->m_organizer.profilePath() == profilePath;
+    };
+    const auto currentTarget = [&]() {
+        if (!sameProfile()) return -1;
+        const int id = contextCreationTarget();
+        if (id < 0) return -1;
+        const auto info = ModInfo::getByIndex(id);
+        return info && info->name() == targetName ? id : -1;
+    };
+    const int target = currentTarget();
+    if (target < 0) return;
+    const auto beforeDialog = captureMovementLayout(true);
+    // No disk or priority changes are made until the context and the
+    // existing tree can be represented and verified by the planner.
+    if (!beforeDialog || !CreationPlan::insert(*beforeDialog, target,
+            static_cast<int>(ModInfo::getNumMods()), below, m_settings->maximumNestingDepth())) {
+        MOBase::reportError(tr("MO2 Essentials could not verify this separator's group. No separator was created."));
+        return;
+    }
+
+    MOBase::GuessedValue<QString> name;
+    name.setFilter(&MOBase::fixDirectoryName);
+    while (name->isEmpty()) {
+        bool ok = false;
+        name.update(QInputDialog::getText(view->window(), tr("Create Sub-Separator..."),
+            tr("Enter a name for the new sub-separator:"), QLineEdit::Normal, "", &ok),
+            MOBase::GUESS_USER);
+        if (!ok || !view) return;
+    }
+    if (core->modList()->getMod(name) != nullptr) {
+        MOBase::reportError(tr("A mod or separator with this name already exists."));
+        return;
+    }
+    name->append("_separator");
+    if (core->modList()->getMod(name) != nullptr) {
+        MOBase::reportError(tr("A separator with this name already exists."));
+        return;
+    }
+    if (currentTarget() != target || captureMovementLayout(true) != beforeDialog ||
+        !CreationPlan::insert(*beforeDialog, target, static_cast<int>(ModInfo::getNumMods()),
+            below, m_settings->maximumNestingDepth())) {
+        MOBase::reportError(tr("The profile, selection or mod order changed. No separator was created."));
+        return;
+    }
+
+    // Native indexes can shift when a directory is created. Remember all
+    // identities by exact name and then re-resolve them after refresh.
+    std::map<int, QString> names;
+    std::set<QString> uniqueNames;
+    for (const auto& entry : *beforeDialog) {
+        const auto info = ModInfo::getByIndex(entry.id);
+        if (!info || info->name().isEmpty() || !uniqueNames.insert(info->name()).second) return;
+        names.emplace(entry.id, info->name());
+    }
+    if (core->createMod(name) == nullptr) return;
+    const QString createdName = name;
+    const auto incomplete = [this]() {
+        MOBase::reportError(tr("The separator was created, but its nested placement could not be verified. Inspect the new separator before continuing. No separator will be deleted automatically."));
+    };
+    if (!sameProfile()) { incomplete(); return; }
+    core->refresh();
+    if (!sameProfile()) { incomplete(); return; }
+    const auto createdIndex = ModInfo::getIndex(createdName);
+    if (createdIndex >= ModInfo::getNumMods()) { incomplete(); return; }
+    const int createdId = static_cast<int>(createdIndex);
+    const auto created = ModInfo::getByIndex(createdId);
+    if (!created || !created->isSeparator() || created->name() != createdName) {
+        incomplete(); return;
+    }
+
+    std::map<int, int> reidentified;
+    for (const auto& [id, oldName] : names) {
+        const auto index = ModInfo::getIndex(oldName);
+        if (index >= ModInfo::getNumMods()) { incomplete(); return; }
+        const auto info = ModInfo::getByIndex(index);
+        if (!info || info->name() != oldName) { incomplete(); return; }
+        reidentified.emplace(id, static_cast<int>(index));
+    }
+    const auto native = captureMovementLayout(true);
+    const auto existing = native ?
+        CreationPlan::remapExisting(*beforeDialog, *native, reidentified, createdId) : std::nullopt;
+    const auto plan = existing ?
+        CreationPlan::insert(*existing, reidentified.at(target), createdId, below, m_settings->maximumNestingDepth()) : std::nullopt;
+    if (!native || !plan || !sameProfile()) { incomplete(); return; }
+    const auto parent = ModInfo::getByIndex(plan->parent);
+    if (!parent || !parent->isSeparator()) { incomplete(); return; }
+    const QString parentName = parent->name();
+    MO2_TRACE(QStringLiteral("context creation target=%1 parent=%2 new=%3 position=%4")
+        .arg(targetName).arg(parentName).arg(createdName).arg(plan->position));
+
+    // Reuse the independently verified movement transaction. Its rollback
+    // checkpoint includes the newly created independent separator; it cannot
+    // remove the directory. Only the new header's priority/depth/limit change.
+    if (!applyPlannedMovement(*native, plan->expected, [&]() {
+        if (!sameProfile()) return false;
+        if (profile->getModPriority(createdId) != plan->position)
+            core->modList()->changeModPriority(createdId, plan->position);
+        return sameProfile();
+    })) { incomplete(); return; }
+    if (!sameProfile()) { incomplete(); return; }
+    if (auto color = core->settings().colors().previousSeparatorColor()) created->setColor(*color);
+    MO2_TRACE(QStringLiteral("context creation verified name=%1 parent=%2 limit=0").arg(createdName).arg(parentName));
+#ifdef MO2_INTEGRITY_TIMING
+    traceCommit(profilePath, createdName, parentName, plan->position);
+    try {
+        for (int delay : {50, 150, 300, 500, 1000, 2000, 5000}) {
+            QTimer::singleShot(delay, this, [profilePath, delay]() {
+                traceIntegrityDisk(profilePath, QStringLiteral("scheduled-%1").arg(delay), false);
+            });
+        }
+    } catch (...) {}
+#endif
+    if (!selectCreatedItem(*view, createdName, CreationFocusKind::NestedSeparator, parentName)) {
+        MO2_TRACE(QStringLiteral("context creation focus not armed: created row unresolved or context changed"));
+    }
+}
+
+void Plugin::populateContextMenu(QMenu* contextMenu) {
             const auto originalActions = contextMenu->actions();
             QAction* insertionPoint = nullptr;
             bool separatorMenu = false;
@@ -3223,28 +4981,37 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
                 if (insertionPoint) contextMenu->insertAction(insertionPoint, item);
                 else contextMenu->addAction(item);
             };
-            const int detachHeader = selectedDetachSeparator();
-            std::vector<int> nestHeaders;
+            if (m_settings->subSeparatorsEnabled()) {
+            std::vector<int> detachHeaders, nestHeaders;
+            const int detachHeader = selectedDetachSeparator(&detachHeaders);
             const int nestHeader = selectedNestSeparator(&nestHeaders);
-            if (selectedModIndexes().size() > 1 && nestHeader >= 0 && m_settings->pluginState()) {
-                auto* nestAction = new QAction(nestHeaders.size() > 1 ? tr("Nest Selected Separators") :
-                    (m_settings->debugNaming() ? tr("Nest Under Closest Parent") : tr("Move Under Previous Separator")), contextMenu);
-                nestAction->setEnabled(m_modListView->hasCollapsibleSeparators() &&
+            const auto menuSelection = selectedModIndexes();
+            const auto selectedHeaders = std::count_if(menuSelection.begin(), menuSelection.end(), [](int selectedId) {
+                const auto selectedMod = ModInfo::getByIndex(selectedId);
+                return selectedMod && selectedMod->isSeparator();
+            });
+            if (menuSelection.size() > 1 && selectedHeaders > 0 && m_settings->pluginState()) {
+                // Use effective branch roots, excluding ignored parents and
+                // selected descendants. For a disabled action use headers only.
+                const bool pluralNest = nestHeaders.empty() ? selectedHeaders > 1 : nestHeaders.size() > 1;
+                const bool pluralDetach = detachHeaders.empty() ? selectedHeaders > 1 : detachHeaders.size() > 1;
+                const bool neither = nestHeader < 0 && detachHeader < 0;
+                const bool priorityView = m_modListView->hasCollapsibleSeparators() &&
                     m_modListView->sortOrder() == Qt::AscendingOrder &&
-                    m_modListView->sortColumn() == ModList::COL_PRIORITY);
-                connect(nestAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::nestSelectedUnderPrevious); });
-                insert(nestAction);
-            } else if (selectedModIndexes().size() > 1 && detachHeader >= 0 && m_settings->pluginState()) {
-                auto* detachAction = new QAction(m_settings->debugNaming() ? tr("Detach Separator with Mods") : tr("Move Out with Mods"), contextMenu);
-                detachAction->setEnabled(m_modListView->hasCollapsibleSeparators() &&
-                    m_modListView->sortOrder() == Qt::AscendingOrder &&
-                    m_modListView->sortColumn() == ModList::COL_PRIORITY);
-                connect(detachAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::detachSelectedGroup); });
-                insert(detachAction);
-            } else if (nestHeaders.size() > 1 && m_settings->pluginState()) {
-                auto* nestAction = new QAction(tr("Nest Selected Separators"), contextMenu);
-                nestAction->setEnabled(false);
-                insert(nestAction);
+                    m_modListView->sortColumn() == ModList::COL_PRIORITY;
+                if (nestHeader >= 0 || neither) {
+                    auto* nestAction = new QAction(pluralNest ? tr("Nest Selected Separators") :
+                        tr("Nest Under Previous Separator"), contextMenu);
+                    nestAction->setEnabled(nestHeader >= 0 && priorityView);
+                    connect(nestAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::nestSelectedUnderPrevious); });
+                    insert(nestAction);
+                }
+                if (detachHeader >= 0 || neither) {
+                    auto* detachAction = new QAction(pluralDetach ? tr("Detach Selected Separators with Mods") : tr("Detach with Mods"), contextMenu);
+                    detachAction->setEnabled(detachHeader >= 0 && priorityView);
+                    connect(detachAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::detachSelectedGroup); });
+                    insert(detachAction);
+                }
             } else if (selectedModIndexes().size() > 1 && m_settings->pluginState()) {
                 auto* add = new QAction(tr("Add Selected Mods to Closest Separators"), contextMenu);
                 auto* remove = new QAction(tr("Remove Selected Mods from Closest Separators"), contextMenu);
@@ -3255,38 +5022,26 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
                 insert(add);
                 insert(remove);
             } else if (separatorMenu) {
-                const bool debugNames = m_settings->debugNaming();
-                auto* nestAction = new QAction(debugNames ? tr("Nest Under Closest Parent") : tr("Move Under Previous Separator"), contextMenu);
+                auto* nestAction = new QAction(tr("Nest Under Previous Separator"), contextMenu);
                 connect(nestAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::nestSelectedUnderPrevious); });
-                auto* detachAction = new QAction(debugNames ? tr("Detach Separator with Mods") : tr("Move Out with Mods"), contextMenu);
+                auto* detachAction = new QAction(tr("Detach with Mods"), contextMenu);
                 connect(detachAction, &QAction::triggered, this, [this]() { recordAction(&Plugin::detachSelectedGroup); });
                 bool canNest = false, canDetach = false, hideSeparatorActions = false;
                 if (m_settings->pluginState() && m_modListView->hasCollapsibleSeparators() &&
                     m_modListView->sortOrder() == Qt::AscendingOrder &&
                     m_modListView->sortColumn() == ModList::COL_PRIORITY) {
-                    const auto selected = m_modListView->selectionModel()->currentIndex();
-                    auto profile = m_modListView->m_core->currentProfile();
-                    if (selected.isValid() && profile) {
-                        const int selectedIndex = selected.data(ModList::IndexRole).toInt();
-                        const auto mod = ModInfo::getByIndex(selectedIndex);
-                        if (mod && mod->isSeparator()) {
-                            auto* proxy = m_modListView->m_byPriorityProxy;
-                            if (getNest(mod) == 1) {
-                                if (proxy->m_IndexToItem.contains(selectedIndex)) {
-                                    const auto* item = proxy->m_IndexToItem.at(selectedIndex).get();
-                                    canDetach = item->parent && item->parent->mod && item->parent->mod->isSeparator();
-                                }
-                            } else if (proxy->m_IndexToItem.contains(selectedIndex)) {
-                                const auto* item = proxy->m_IndexToItem.at(selectedIndex).get();
-                                hideSeparatorActions = std::any_of(item->children.begin(), item->children.end(),
-                                    [](const auto* entry) { return entry->mod && entry->mod->isSeparator(); });
-                                if (!hideSeparatorActions && item->parent == &proxy->m_Root) {
-                                    for (const auto* sibling : proxy->m_Root.children) {
-                                        if (sibling == item) break;
-                                        if (sibling->mod && sibling->mod->isSeparator()) canNest = true;
-                                    }
-                                }
-                            }
+                    canNest = nestHeader >= 0;
+                    canDetach = detachHeader >= 0;
+                    const auto currentRow = m_modListView->selectionModel()->currentIndex();
+                    if (currentRow.isValid()) {
+                        const int selectedId = currentRow.data(ModList::IndexRole).toInt();
+                        auto* priorityProxy = m_modListView->m_byPriorityProxy;
+                        const auto found = priorityProxy->m_IndexToItem.find(selectedId);
+                        if (found != priorityProxy->m_IndexToItem.end()) {
+                            const auto* selectedItem = found->second.get();
+                            hideSeparatorActions = !canNest && !canDetach &&
+                                std::any_of(selectedItem->children.begin(), selectedItem->children.end(),
+                                    [](const auto* childEntry) { return childEntry->mod && childEntry->mod->isSeparator(); });
                         }
                     }
                 }
@@ -3317,6 +5072,13 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
                                 }
                             }
                         }
+                        if constexpr (Hierarchy::liveDepth > 1) {
+                            const auto layout = captureMovementLayout(true);
+                            if (layout && DeepPlan::deep(*layout)) {
+                                canAdd = batchNormalMods(true, false);
+                                canRemove = batchNormalMods(false, false);
+                            }
+                        }
                         auto* add = new QAction(tr("Add Mod to Closest Separator"), contextMenu);
                         auto* remove = new QAction(tr("Remove Mod from Closest Separator"), contextMenu);
                         add->setEnabled(canAdd);
@@ -3328,13 +5090,14 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
                     }
                 }
             }
+            }
             auto* historyAction = new QWidgetAction(contextMenu);
             auto* historyRow = new QWidget(contextMenu);
             auto* layout = new QHBoxLayout(historyRow);
             layout->setContentsMargins(0, 0, 0, 0);
             layout->setSpacing(0);
-            auto* undo = new HistoryMenuButton(tr("Undo"), historyRow);
-            auto* redo = new HistoryMenuButton(tr("Redo"), historyRow);
+            auto* undo = new HistoryMenuButton(tr("Undo"), historyRow, contextMenu);
+            auto* redo = new HistoryMenuButton(tr("Redo"), historyRow, contextMenu);
             int height = contextMenu->fontMetrics().height() + 6;
             for (auto* item : originalActions) {
                 if (!item->isSeparator() && contextMenu->actionGeometry(item).height() > 0) {
@@ -3359,37 +5122,79 @@ bool Plugin::eventFilter(QObject* watched, QEvent* event) {
             layout->addWidget(undo, 1);
             layout->addWidget(divider, 0, Qt::AlignVCenter);
             layout->addWidget(redo, 1);
+            const bool historyReady = reconcileMovementHistory();
             const auto current = snapshot();
-            undo->setEnabled(!m_undo.empty() && current == m_undo.back().after);
-            redo->setEnabled(!m_redo.empty() && current == m_redo.back().before);
+            const bool historyTree = m_modListView->hasCollapsibleSeparators() &&
+                m_modListView->sortOrder() == Qt::AscendingOrder &&
+                m_modListView->sortColumn() == ModList::COL_PRIORITY;
+            undo->setEnabled(historyReady && !m_undo.empty() && current == m_undo.back().after &&
+                (!m_undo.back().reconciled || historyTree));
+            redo->setEnabled(historyReady && !m_redo.empty() && current == m_redo.back().before &&
+                (!m_redo.back().reconciled || historyTree));
             connect(undo, &QPushButton::clicked, this, [this, contextMenu]() { contextMenu->hide(); undoAction(); });
             connect(redo, &QPushButton::clicked, this, [this, contextMenu]() { contextMenu->hide(); redoAction(); });
             historyAction->setDefaultWidget(historyRow);
             insert(historyAction);
 
-			for (auto action : contextMenu->actions()) {
-				if (action->text() == contextMenu->metaObject()->tr("All Mods", nullptr)) {
-					auto globalContextMenu = static_cast<ModListGlobalContextMenu*>(action->menu());
-					connect(globalContextMenu, &QMenu::aboutToShow, [globalContextMenu]() {
-						auto actions = globalContextMenu->actions();
-						auto metaObject = globalContextMenu->metaObject();
-						if (!std::any_of(actions.begin(), actions.end(), [metaObject](auto a) {
-								return a->text() == metaObject->tr("Install mod inside... ", nullptr) ||
-							           a->text() == metaObject->tr("Create empty mod inside", nullptr);
-							}))
-							return;
-						for (auto action : actions) {
-							if (action->text() == metaObject->tr("Create separator above", nullptr)) {
-								action->setText(QObject::tr("Create separator inside"));
-								break;
-							}
-						}
-					});
-				}
-			}
-		});
-	}
-	return false;
+            // Keep every native menu action intact, including Create separator
+            // above. Add at most one separate plugin action to the native
+            // All Mods submenu, before Qt calculates that submenu's geometry.
+            for (auto* action : originalActions) {
+                if (action->text() != contextMenu->metaObject()->tr("All Mods", nullptr) || !action->menu())
+                    continue;
+                auto* submenu = action->menu();
+                connect(submenu, &QMenu::aboutToShow, this, [this, submenu]() {
+                    const auto actions = submenu->actions();
+                    QAction* nativeCreation = nullptr;
+                    for (auto* item : actions) {
+                        if (item->objectName() == QStringLiteral("MO2EssentialsCreateSubSeparator")) {
+                            submenu->removeAction(item);
+                            item->deleteLater();
+                        } else if (item->text() == submenu->metaObject()->tr("Create separator above", nullptr)) {
+                            nativeCreation = item;
+                        }
+                    }
+                    const int target = contextCreationTarget();
+                    if (target < 0 || !nativeCreation || !nativeCreation->isEnabled()) return;
+                    const auto mod = ModInfo::getByIndex(target);
+                    const auto targetName = mod->name();
+                    const auto profilePath = m_settings->m_organizer.profilePath();
+                    if (profilePath.isEmpty()) return;
+                    const auto index = actions.indexOf(nativeCreation);
+                    QAction* next = nullptr;
+                    for (auto i = index + 1; i < actions.size(); ++i) {
+                        if (actions[i]->objectName() != QStringLiteral("MO2EssentialsCreateSubSeparator")) {
+                            next = actions[i];
+                            break;
+                        }
+                    }
+                    const auto appendCreation = [&](bool below) {
+                        auto* create = new QAction(below ? tr("Create Sub-Separator Below") :
+                            tr("Create Sub-Separator Inside"), submenu);
+                        create->setObjectName(QStringLiteral("MO2EssentialsCreateSubSeparator"));
+                        if (next) submenu->insertAction(next, create);
+                        else submenu->addAction(create);
+                        connect(create, &QAction::triggered, this, [this, targetName, profilePath, below]() {
+                            const auto epoch = m_selectionEpoch;
+                            // Let the native QMenu activation unwind before opening
+                            // the dialog or arming the creation-focus observer.
+                            QTimer::singleShot(0, this, [this, targetName, profilePath, epoch, below]() {
+                                if (m_selectionEpoch != epoch || !m_settings || !m_settings->pluginState()) return;
+                                if (QApplication::activePopupWidget() || QApplication::activeModalWidget()) {
+                                    MO2_TRACE(QStringLiteral("context creation cancelled: another popup or modal active"));
+                                    return;
+                                }
+                                createContextSubSeparator(targetName, profilePath, below);
+                            });
+                        });
+                    };
+                    const int depth = getNest(mod);
+                    const int cap = m_settings->maximumNestingDepth();
+                    if (depth < cap) appendCreation(false);
+                    if (depth > 0 && depth <= cap) appendCreation(true);
+                });
+                break;
+            }
 }
 
 } // namespace SubSeparator

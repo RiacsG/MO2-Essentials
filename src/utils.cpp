@@ -6,6 +6,8 @@
 #include <mo.h>
 
 #include "settings.h"
+#include "hierarchy.h"
+#include <algorithm>
 #include "debugtrace.h"
 
 namespace Utils {
@@ -41,7 +43,11 @@ void lockAbovePosition(ModListByPriorityProxy& priorityProxy, int parentIndex, i
 		item = item->children[row - 1];
 	while (item && item->mod->isSeparator()) {
 		auto maxSize = SubSeparator::getMaxSize(item->mod);
-		SubSeparator::setMaxSize(item->mod, 0 <= maxSize ? maxSize : item->children.size());
+        const int direct = SubSeparator::Hierarchy::liveDepth > 1 && SubSeparator::getNest(item->mod) > 0
+            ? static_cast<int>(std::count_if(item->children.begin(), item->children.end(),
+                [](const auto* child) { return child->mod && !child->mod->isSeparator(); }))
+            : static_cast<int>(item->children.size());
+        SubSeparator::setMaxSize(item->mod, 0 <= maxSize ? maxSize : direct);
 		if (item->children.size() == 0)
 			break;
 		item = item->children[item->children.size() - 1];

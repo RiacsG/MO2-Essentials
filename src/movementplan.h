@@ -1,4 +1,5 @@
 #pragma once
+#include "hierarchy.h"
 
 // Pure, deterministic planning. No Qt, profile writes, or native calls.
 #include <algorithm>
@@ -32,26 +33,37 @@ inline int position(const Layout& layout, int id) {
     const auto it = std::find_if(layout.begin(), layout.end(), [id](const auto& e) { return e.id == id; });
     return it == layout.end() ? -1 : static_cast<int>(it - layout.begin());
 }
-// Mirrors the priority tree's two-level ownership and explicit nested limits.
+// Keep all movement transactions on the qualified depth until their
+// selection, ownership and replay logic supports larger trees.
 inline std::optional<Owners> owners(const Layout& layout) {
     Owners result;
-    int main = -1, sub = -1, limit = -1, ownedEntryCount = 0;
+    Hierarchy::Path<const Entry*> path(nullptr);
     for (const auto& e : layout) {
         if (e.id < 0 || result.contains(e.id)) return std::nullopt;
-        if (e.kind == Kind::Special) { result.emplace(e.id, -1); continue; }
+        const Entry* parent = nullptr;
         if (e.kind == Kind::Separator) {
-            if (e.depth == 0) {
-                result.emplace(e.id, -1); main = e.id; sub = -1;
-            } else if (e.depth == 1 && main >= 0 && e.limit >= -1) {
-                result.emplace(e.id, main); sub = e.id; limit = e.limit; ownedEntryCount = 0;
-            } else return std::nullopt;
-        } else {
-            if (sub >= 0 && limit >= 0 && ownedEntryCount >= limit) sub = -1;
-            result.emplace(e.id, sub >= 0 ? sub : main);
-            if (sub >= 0) ++ownedEntryCount;
+            if (!path.accepts(e.depth) || (e.depth > 0 && e.limit < -1)) return std::nullopt;
+            parent = path.separator(&e, e.depth);
+        } else if (e.kind != Kind::Special) {
+            parent = path.ordinaryMod([](const Entry* header) { return header->limit; });
         }
+        result.emplace(e.id, parent ? parent->id : -1);
     }
     return result;
+}
+// Admission only: never reinterpret existing deeper metadata when lowering
+// the preference. Historical replay is deliberately outside this gate.
+inline bool respectsDepthAdmission(const Layout& before, const Layout& after, int cap) {
+    if (cap < 1 || cap > static_cast<int>(Hierarchy::liveDepth)) return false;
+    std::map<int, int> previousDepth;
+    for (const auto& e : before)
+        if (e.kind == Kind::Separator) previousDepth.emplace(e.id, e.depth);
+    for (const auto& e : after) {
+        if (e.kind != Kind::Separator || e.depth <= cap) continue;
+        const auto old = previousDepth.find(e.id);
+        if (old == previousDepth.end() || e.depth > old->second) return false;
+    }
+    return true;
 }
 inline std::optional<Layout> moveBefore(const Layout& layout, const Move& move) {
     const std::set<int> selected(move.ids.begin(), move.ids.end());
@@ -363,12 +375,14 @@ inline bool historyGroupMatches(const Layout& layout, const std::vector<int>& gr
     const auto& header = layout[static_cast<std::size_t>(headerPos)];
     if (header.kind != Kind::Separator) return false;
     if (header.depth == 0) return mainSelectionGroup(layout, header.id) == group;
-    if (header.depth != 1) return false;
+    if (header.depth < 1 || header.depth > static_cast<int>(Hierarchy::liveDepth)) return false;
     std::vector<int> actual{header.id};
     for (const auto& entry : layout) {
-        if (membership->at(entry.id) != header.id) continue;
-        if (entry.kind != Kind::Mod) return false;
-        actual.push_back(entry.id);
+        for (int parent = membership->at(entry.id); parent >= 0; parent = membership->at(parent)) {
+            if (parent != header.id) continue;
+            actual.push_back(entry.id);
+            break;
+        }
     }
     return actual == group;
 }
@@ -399,6 +413,24 @@ inline std::optional<Move> historyBlockMove(const std::vector<int>& from,
     predicted.insert(insertAt, group.begin(), group.end());
     if (predicted != to) return std::nullopt;
     return Move{group, anchor};
+}
+// A recorded group can end directly before Overwrite. Rotate the
+// displaced contiguous block upwards instead of targeting the special row.
+// Prove both descriptions of the permutation before exposing a native move.
+inline std::optional<Move> historyTailRotation(const std::vector<int>& from,
+    const std::vector<int>& to, const std::vector<int>& group, int overwriteId) {
+    if (overwriteId < 0 || from.empty() || from.back() != overwriteId ||
+        to.empty() || to.back() != overwriteId) return std::nullopt;
+    const auto direct = historyBlockMove(from, to, group);
+    if (!direct || direct->anchor != overwriteId) return std::nullopt;
+    const auto first = std::find(from.begin(), from.end(), group.front());
+    const auto begin = first + static_cast<std::ptrdiff_t>(group.size());
+    if (from.end() - begin < 3) return std::nullopt;
+    const std::vector<int> displaced(begin, from.end() - 1);
+    if (displaced.size() > group.size()) return std::nullopt;
+    const auto inverse = historyBlockMove(from, to, displaced);
+    if (!inverse || inverse->anchor != group.front()) return std::nullopt;
+    return inverse;
 }
 // A batch detachment (one or several parents) may be one reversible block.
 // Reuse the established block history path only when one recorded block

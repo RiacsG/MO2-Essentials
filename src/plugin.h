@@ -2,6 +2,7 @@
 
 #include <iplugin.h>
 #include <QPointer>
+#include <QPersistentModelIndex>
 #include <QPoint>
 #include <optional>
 #include <vector>
@@ -16,6 +17,9 @@ class ModListView;
 class QAbstractItemModel;
 class QItemSelectionModel;
 class QDropEvent;
+class QTimer;
+class QMenu;
+class QAbstractItemDelegate;
 
 namespace SubSeparator {
 
@@ -27,7 +31,10 @@ class Plugin final : public QObject, public MOBase::IPlugin {
 	Q_PLUGIN_METADATA(IID "org.tannin.SubSeparator" FILE "plugin.json")
 
 public:
-	static constexpr auto NAME = "MO2 - Essentials";
+	static void checkRestoredHierarchy();
+    static int hierarchyNotice(bool announce);
+    static void scheduleHierarchyCheck();
+    static constexpr auto NAME = "MO2 - Essentials";
     // Stable storage namespace: never rename this with the visible plugin.
     static constexpr auto METADATA_NAMESPACE = "Sub-Separator";
 
@@ -41,6 +48,9 @@ public:
 	bool eventFilter(QObject*, QEvent*) override;
 
 private slots:
+    void onNativeRefreshStarted();
+    void onNativeRefreshFinished();
+    void onNativeModInstalled(const QString& name);
 	void onModRemoved(const QModelIndex& index, int first, int last);
 
 	void onDownloadDropped(int row, int priority);
@@ -52,8 +62,9 @@ private:
 	bool detachSelectedGroup();
 	std::vector<int> selectedModIndexes() const;
 	int selectedDetachSeparator(std::vector<int>* headers = nullptr) const;
-	int selectedNestSeparator(std::vector<int>* headers = nullptr) const;
-    bool nestSelectedBatch(const std::vector<int>& indexes);
+	int selectedNestSeparator(std::vector<int>* headers = nullptr, std::vector<int>* effectiveRows = nullptr) const;
+    int selectedSeparatorAction(bool nesting, std::vector<int>* headers, std::vector<int>* effectiveRows = nullptr) const;
+    bool nestSelectedBatch(const std::vector<int>& indexes, const std::vector<int>& effectiveRows);
 	bool batchNormalMods(bool adding, bool execute);
 	struct DetachOrder {
         std::vector<int> original, detached;
@@ -77,7 +88,7 @@ private:
 	bool undoAction();
 	bool redoAction();
 	bool recordAction(bool (Plugin::*operation)());
-    // Value-only history for separators explicitly detached as a batch.
+    // Value-only history for explicitly detached separators, single or batch.
     struct BatchDetachExpansion {
         std::vector<std::pair<int, bool>> before, after;
     };
@@ -91,7 +102,14 @@ private:
         std::optional<BatchDetachExpansion> batchDetachExpansion;
         std::vector<int> batchDetachMove;
         std::vector<MovementPlan::Move> batchDetachSequence;
+        bool reconciled = false;
     };
+    using HistoryIdentities = std::map<int, std::pair<QString, MovementPlan::Kind>>;
+    HistoryIdentities m_historyIdentities;
+    std::optional<HistoryIdentities> historyIdentities(const Snapshot& state) const;
+    void clearMovementHistory();
+    bool reconcileMovementHistory();
+    bool restoreReconciledHistory(const Snapshot& target, const Snapshot& fallback);
     std::optional<MovementPlan::SelectionTransition> m_pendingAdoptionSelection;
     std::vector<int> m_pendingAdoptionMove;
     bool m_pendingBatchNest = false;
@@ -130,13 +148,27 @@ private:
 	bool m_restoring = false;
     bool m_plannedRecoveryFailed = false;
     std::uint64_t m_selectionEpoch = 0;
-    std::optional<MovementPlan::Layout> captureMovementLayout(bool verifyTree) const;
+    struct ShiftBranchGesture {
+        QPersistentModelIndex index;
+        QString profilePath;
+        std::uint64_t epoch;
+    };
+    std::optional<ShiftBranchGesture> m_shiftBranchGesture;
+    std::optional<MovementPlan::Layout> captureMovementLayout(bool verifyTree,
+        QString* reason = nullptr, bool* treeMismatch = nullptr) const;
 	static inline Plugin* s_instance = nullptr;
 	void appendHistory(const Snapshot& before, const Snapshot& after);
 	void installHook();
 	void installUi();
 	void takeOverConnections();
 	void uninstall();
+    void populateContextMenu(QMenu* contextMenu);
+    int contextCreationTarget() const;
+    void createContextSubSeparator(const QString& targetName, const QString& profilePath, bool below = false);
+    enum class CreationFocusKind { Separator, EmptyMod, InstalledMod, NestedSeparator };
+    static bool selectCreatedItem(ModListView& view, const QString& name, CreationFocusKind kind,
+        const QString& parentName = {});
+
 
 public:
 	// parentModIndex, row
@@ -146,18 +178,33 @@ public:
     static inline std::set<int> s_previewReceiving;
     static void setPreviewOwners(std::set<int> owners, std::set<int> receiving = {});
 	static bool recordMovement(bool track, const std::function<bool()>& operation);
+    static bool selectCreatedSeparator(ModListView& view, const QString& name);
+    static bool selectCreatedMod(ModListView& view, const QString& name);
+    static bool setSubSeparatorsEnabled(bool enabled);
     static std::optional<MovementPlan::Layout> plannedLayout();
     static void queueGroupMove(const std::vector<int>& group);
     static void queuePartialMainExpansion(const std::vector<int>& group, const std::vector<int>& moving);
     static void queueAdoptedSelection(const std::vector<int>& originalGroup,
         const MovementPlan::Layout& expected, bool mainGroup = false);
+    static bool applyDeepMovement(const MovementPlan::Layout& before,
+        const MovementPlan::Layout& expected, const std::vector<int>& moving);
     static bool applyPlannedMovement(const MovementPlan::Layout& before,
-        const MovementPlan::Layout& expected, const std::function<bool()>& move);
+        const MovementPlan::Layout& expected, const std::function<bool()>& move,
+        bool allowTransientShallowHierarchy = false);
 
 private:
 	Settings* m_settings = nullptr;
 	ModListView* m_modListView = nullptr;
 	std::vector<QMetaObject::Connection> m_connections{};
+    QPointer<QObject> m_contextMenuObserver;
+    QPointer<QObject> m_createdItemFocus;
+    bool m_nativeRefreshTracked = false;
+    QTimer* m_noticeTimer=nullptr;
+    QString m_noticeProfile;
+    int m_noticeState=-1;
+    bool m_nativeRefreshPending = false;
+    QPointer<QAbstractItemDelegate> m_nativeVersionDelegate;
+    QPointer<QAbstractItemDelegate> m_recursiveVersionDelegate;
 };
 
 } // namespace SubSeparator

@@ -1,7 +1,12 @@
 # Credits
 
-- **goldghoti** — original author of [Sub-Separator for Mod Organizer 2](https://www.nexusmods.com/skyrimspecialedition/mods/165629), the foundation of MO2 Essentials. Original author attribution and license are retained.
-- **Mod Organizer 2 developers and contributors** — [Mod Organizer 2](https://github.com/ModOrganizer2/modorganizer), its native interfaces and development infrastructure.
-- The maintainers and contributors of the dependencies referenced in `CMakeLists.txt`, including Qt, Boost and usvfs. Their applicable licenses remain in effect.
+- **Riacs** — MO2 Essentials development and maintenance.
+- **goldghoti** — original Sub-Separator developer, credited in the plugin.
+- **Mod Organizer 2 contributors** — host application and interfaces.
+- **Qt, Boost, UIBase and USVFS contributors** — upstream tools and components
+  used by the build.
 
-MO2 Essentials is an independent modified project, not an official MO2 release or an endorsement by the original authors.
+Thanks to the users who report bugs and provide reproducible test cases.
+
+The source retains its supplied GNU GPL v3 license and upstream attribution.
+Upstream dependencies retain their respective licenses.

@@ -3,6 +3,7 @@
 #include <set>
 
 #include <modelutils.h>
+#include <modlistsortproxy.h>
 
 QString settingName(const QString& section, const QString& key) {
 	static const auto func = reinterpret_cast<QString*(__cdecl*)(QString*, const QString*, const QString*)>(
@@ -83,6 +84,7 @@ void ModListView::setOverwriteMarkers(const QModelIndexList& indexes) {
 	func(this, &indexes);
 }
 
+bool ModListView::isFilterActive() const { return m_sortProxy && m_sortProxy->isFilterActive(); }
 Qt::SortOrder ModListView::sortOrder() const { return m_sortProxy ? m_sortProxy->sortOrder() : Qt::AscendingOrder; }
 
 int ModListView::sortColumn() const { return m_sortProxy ? m_sortProxy->sortColumn() : -1; }

@@ -1,28 +1,41 @@
 {
-  "version": 3,
-  "configurePresets": [
-    {
-      "name": "msvc-2022",
-      "generator": "Visual Studio 17 2022",
-      "architecture": "x64",
-      "binaryDir": "${sourceDir}/build",
-      "cacheVariables": {
-        "QT_ROOT": {
-          "type": "PATH",
-          "value": "$env{QT_ROOT}"
-        },
-        "PYTHON_ROOT": {
-          "type": "PATH",
-          "value": "$env{PYTHON_ROOT}"
+    "version": 3,
+    "configurePresets": [
+        {
+            "name": "msvc-2022",
+            "generator": "Visual Studio 17 2022",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "QT_ROOT": {
+                    "type": "PATH",
+                    "value": "$env{QT_ROOT}"
+                },
+                "PYTHON_ROOT": {
+                    "type": "PATH",
+                    "value": "$env{PYTHON_ROOT}"
+                },
+                "CMAKE_PREFIX_PATH": {
+                    "type": "PATH",
+                    "value": "$env{QT_ROOT}"
+                },
+                "MO2_ESSENTIALS_DIAGNOSTIC": {
+                    "type": "BOOL",
+                    "value": "OFF"
+                }
+            },
+            "architecture": "x64"
         }
-      }
-    }
-  ],
-  "buildPresets": [
-    {
-      "name": "release",
-      "configuration": "RelWithDebInfo",
-      "configurePreset": "msvc-2022"
-    }
-  ]
+    ],
+    "buildPresets": [
+        {
+            "name": "release",
+            "description": "",
+            "displayName": "",
+            "configuration": "RelWithDebInfo",
+            "configurePreset": "msvc-2022",
+            "targets": [
+                "SubSeparator"
+            ]
+        }
+    ]
 }
