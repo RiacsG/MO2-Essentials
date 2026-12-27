@@ -1,5 +1,21 @@
+#include <QSaveFile>
+#include <QFile>
+#include <QTemporaryFile>
+#include <QDebug>
+#include <report.h>
+#include <mutex>
+#include <set>
+#include <map>
+#include "restoreguard.h"
 #include "settings.h"
+#include <QElapsedTimer>
+#include <vector>
 #include "debugtrace.h"
+#include "hierarchy.h"
+#include "suspensionplan.h"
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <QObject>
 #include <QCoreApplication>
@@ -22,6 +38,8 @@
 namespace SubSeparator {
 
 namespace {
+const auto suspensionKey = QStringLiteral("suspension044/checkpoint");
+const auto recoveryKey = QStringLiteral("suspension044/recovery");
 QString legacyKey(const QString& path, const QString& field) {
     const auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(path)).toCaseFolded();
     const auto hash = QCryptographicHash::hash(normalized.toUtf8(), QCryptographicHash::Sha256).toHex();
@@ -42,67 +60,291 @@ QString separatorId(const QSharedPointer<ModInfo>& mod) {
 QString valueKey(const QSharedPointer<ModInfo>& mod, const QString& field) {
     return QStringLiteral("separators/") + separatorId(mod) + QStringLiteral("/") + field;
 }
-void migrateProfile(const QString& path, bool allowLegacy) {
-    if (path.isEmpty() || !QDir(path).exists() || ModInfo::getNumMods() == 0) return;
-    QSettings file(metadataPath(path), QSettings::IniFormat);
-    if (file.value(QStringLiteral("schema"), 0).toInt() == 1) return;
-    for (unsigned int i = 0; i < static_cast<unsigned int>(ModInfo::getNumMods()); ++i) {
+// QSettings instances for the same path share pending writes. A second handle
+// alone cannot prove that either MO2's ID or our conversion reached disk.
+template<class Check>
+bool verifyMigrationFile(const QString& filename, Check check) {
+    QFile source(filename);
+    QTemporaryFile snapshot;
+    if (!source.open(QIODevice::ReadOnly) || !snapshot.open()) return false;
+    const auto data = source.readAll();
+    if (source.error() != QFileDevice::NoError || data.isEmpty() || data.size() != source.size() ||
+        snapshot.write(data) != data.size() || !snapshot.flush()) return false;
+    snapshot.close();
+    QSettings disk(snapshot.fileName(), QSettings::IniFormat);
+    return check(disk) && disk.status() == QSettings::NoError;
+}
+
+// After a failed sync, even a schema value can still exist in the process
+// cache. Quarantine only that profile until a clean launch can read the file.
+std::mutex migrationMutex;
+std::set<QString> failedProfiles;
+bool migrationBlocked(const QString& path) {
+    const std::lock_guard migrationLock(migrationMutex);
+    return !failedProfiles.empty() && failedProfiles.contains(QDir::cleanPath(path).toCaseFolded());
+}
+bool deferMigration(const QString& path) {
+    {
+        const std::lock_guard migrationLock(migrationMutex);
+        if (!failedProfiles.insert(QDir::cleanPath(path).toCaseFolded()).second) return false;
+    }
+    qWarning() << "MO2 Essentials could not verify profile migration" << path;
+    MO2_TRACE(QStringLiteral("MIGRATION deferred profile=%1").arg(path));
+    return false;
+}
+
+struct MigrationBatch {
+    // Share verified IDs across the one-time scan, never across launches.
+    std::map<QString, QString> verifiedIds;
+};
+
+bool migrateProfile(const QString& path, bool allowLegacy, MigrationBatch& batch) try {
+    if (path.isEmpty() || ModInfo::getNumMods() == 0 || migrationBlocked(path)) return false;
+    if (!QDir(path).exists()) return deferMigration(path);
+    const auto filename = metadataPath(path);
+    QSettings file(filename, QSettings::IniFormat);
+    const auto schemaKey = QStringLiteral("schema");
+    const auto schema = file.value(schemaKey);
+    if (file.status() != QSettings::NoError) return deferMigration(path);
+    if (schema.isValid()) return schema.toInt() == 1 ? true : deferMigration(path);
+    // An unversioned partial hierarchy is not a blank destination.
+    if (!file.childKeys().isEmpty() || !file.childGroups().isEmpty() ||
+        file.status() != QSettings::NoError) return deferMigration(path);
+
+    std::map<QString, int> fields;
+    const auto idKey = QStringLiteral("separatorId043");
+    const auto idPath = QStringLiteral("Plugins/") + QString::fromLatin1(Plugin::METADATA_NAMESPACE)
+                      + QStringLiteral("/") + idKey;
+    const auto migrationModCount = ModInfo::getNumMods();
+    for (unsigned int i = 0; i < migrationModCount; ++i) {
         const auto mod = ModInfo::getByIndex(i);
-        if (!mod || !mod->isSeparator()) continue;
+        if (!mod) return deferMigration(path);
+        if (!mod->isSeparator()) continue;
+        const auto id = separatorId(mod);
+        const auto meta = QDir(mod->absolutePath()).filePath(QStringLiteral("meta.ini"));
+        if (id.isEmpty() || mod->pluginSetting(Plugin::METADATA_NAMESPACE, idKey, QString()).toString() != id)
+            return deferMigration(path);
+        const auto [it, inserted] = batch.verifiedIds.emplace(meta, id);
+        if (it->second != id) return deferMigration(path);
+        if (inserted && !verifyMigrationFile(meta, [&](QSettings& disk) {
+                return disk.value(idPath).toString() == id;
+            })) {
+            batch.verifiedIds.erase(it);
+            return deferMigration(path);
+        }
+        const auto prefix = QStringLiteral("separators/") + id + QStringLiteral("/");
         for (const auto& field : {QStringLiteral("nest"), QStringLiteral("ownershipSize041")}) {
             const int fallback = field == QStringLiteral("nest") ? 0 : -1;
             const auto old = allowLegacy ? mod->pluginSetting(Plugin::METADATA_NAMESPACE, legacyKey(path, field), QVariant()) : QVariant();
             const auto value = old.isValid() ? old : (allowLegacy ?
                 mod->pluginSetting(Plugin::METADATA_NAMESPACE, field, fallback) : QVariant(fallback));
-            file.setValue(valueKey(mod, field), value);
+            bool converted = false;
+            const int number = value.toInt(&converted);
+            if (!converted || number < fallback || !fields.emplace(prefix + field, number).second)
+                return deferMigration(path);
         }
     }
-    file.setValue(QStringLiteral("schema"), 1);
+    if (ModInfo::getNumMods() != migrationModCount) return deferMigration(path);
+    file.setAtomicSyncRequired(true);
+    for (const auto& [key, number] : fields) file.setValue(key, number);
+    file.setValue(schemaKey, 1);
     file.sync();
+    if (file.status() != QSettings::NoError || !verifyMigrationFile(filename, [&](QSettings& disk) {
+            if (disk.value(schemaKey).toInt() != 1) return false;
+            for (const auto& [key, number] : fields) {
+                bool converted = false;
+                const int readNumber = disk.value(key).toInt(&converted);
+                if (!converted || readNumber != number) return false;
+            }
+            return true;
+        })) return deferMigration(path);
+    return true;
+} catch (...) {
+    // ModInfo::getByIndex may throw if a refresh shortened the collection.
+    return deferMigration(path);
 }
 QString activePath() { return Settings::instance().m_organizer.profilePath(); }
 QString migrationMarker(const QString& path) {
     QDir parent(path); parent.cdUp();
     return parent.filePath(QStringLiteral(".SubSeparator043-migrated.ini"));
 }
-void ensureProfile(const QString& path) {
-    if (path.isEmpty()) return;
+bool ensureProfile(const QString& path) {
+    if (path.isEmpty() || migrationBlocked(path)) return false;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    const auto schema = file.value(QStringLiteral("schema"));
+    if (file.status() != QSettings::NoError) return deferMigration(path);
+    if (schema.isValid()) return schema.toInt() == 1 ? true : deferMigration(path);
     QSettings marker(migrationMarker(path), QSettings::IniFormat);
-    migrateProfile(path, !marker.value(QStringLiteral("complete"), false).toBool());
+    const bool completed = marker.value(QStringLiteral("complete"), false).toBool();
+    if (marker.status() != QSettings::NoError) return deferMigration(path);
+    MigrationBatch batch;
+    return migrateProfile(path, !completed, batch);
 }
 int readProfileValue(const QSharedPointer<ModInfo>& mod, const QString& field, int fallback, const QString& path) {
     if (!mod || !mod->isSeparator() || path.isEmpty()) return fallback;
-    ensureProfile(path);
+    if (!ensureProfile(path)) return fallback;
     QSettings file(metadataPath(path), QSettings::IniFormat);
+    if (file.contains(suspensionKey)) return fallback;
     return file.value(valueKey(mod, field), fallback).toInt();
 }
 void writeProfileValue(const QSharedPointer<ModInfo>& mod, const QString& field, int value) {
     const auto path = activePath();
     if (!mod || !mod->isSeparator() || path.isEmpty() || !QDir(path).exists()) return;
+    if (!ensureProfile(path)) return;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    if (file.contains(suspensionKey)) return; // Disabled edits cannot alter the saved hierarchy.
     MO2_TRACE_SCOPE("writeProfileValue");
     MO2_TRACE(QStringLiteral("separator=%1 field=%2 value=%3").arg(mod->name()).arg(field).arg(value));
-    ensureProfile(path);
-    QSettings file(metadataPath(path), QSettings::IniFormat);
     file.setValue(valueKey(mod, field), value);
     file.sync();
 }
 }
 
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+namespace {
+struct VerifiedChild {
+    QString path, name, parent;
+    int priority;
+    QElapsedTimer clock;
+};
+std::vector<VerifiedChild> watched;
+}
+
+void traceWatchFiles(const QString& event) noexcept {
+    try {
+        QStringList sampled;
+        for (const auto& w : watched) {
+            if (sampled.contains(w.path)) continue;
+            sampled.append(w.path);
+            traceIntegrityDisk(w.path, event, true);
+        }
+    } catch (...) {}
+}
+
+void traceObservedParent(const QString& path, const QString& name, const QString& owner, int priority) noexcept {
+    try {
+        for (auto& w : watched) {
+            if (QDir::cleanPath(path) != QDir::cleanPath(w.path) || name != w.name || (owner == w.parent && priority == w.priority)) continue;
+            Diagnostic::write(QStringLiteral("INTEGRITY transition profile=%1 name=%2 elapsedMs=%3 oldParent=%4 parent=%5 oldPriority=%6 priority=%7")
+                .arg(QDir(path).dirName(), name).arg(w.clock.elapsed()).arg(w.parent, owner).arg(w.priority).arg(priority));
+            w.parent = owner;
+            w.priority = priority;
+        }
+    } catch (...) {}
+}
+
+void traceCommit(const QString& path, const QString& name, const QString& owner, int priority) noexcept {
+    try {
+        VerifiedChild w{path, name, owner, priority, {}};
+        w.clock.start();
+        for (auto it = watched.begin(); it != watched.end(); ) {
+            if (it->path == path && it->name == name) it = watched.erase(it);
+            else ++it;
+        }
+        watched.push_back(w);
+        Diagnostic::write(QStringLiteral("INTEGRITY commit profile=%1 priority=%2 parent=%3 name=%4")
+            .arg(QDir(path).dirName()).arg(priority).arg(owner, name));
+        traceIntegrityDisk(path, QStringLiteral("verified"));
+    } catch (...) {}
+}
+
+// Independent file observations. Never call separatorId(), ensureProfile()
+// or the migration/writer paths while collecting evidence.
+void traceIntegrityDisk(const QString& path, const QString& event, bool force) noexcept {
+    try {
+        if (path.isEmpty()) return;
+        static std::map<QString, QByteArray> fingerprints;
+        for (const auto& leaf : {QStringLiteral("modlist.txt"), QStringLiteral("SubSeparator.ini")}) {
+            const auto filename = QDir(path).filePath(leaf);
+            QFile input(filename);
+            const bool opened = input.open(QIODevice::ReadOnly);
+            const auto data = opened ? input.readAll() : QByteArray();
+            input.close();
+            const auto digest = opened ? QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex() : QByteArray("unavailable");
+            if (!force && fingerprints[filename] == digest) continue;
+            fingerprints[filename] = digest;
+            QStringList rows;
+            if (opened && leaf == QStringLiteral("modlist.txt")) {
+                const auto lines = QString::fromUtf8(data).split(QLatin1Char('\n'));
+                QStringList ordered;
+                int ordinal = 0;
+                for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
+                    const auto line = it->trimmed();
+                    if (line.size() < 2 || !QStringLiteral("+-*").contains(line.front())) continue;
+                    if (line.endsWith(QStringLiteral("_separator"), Qt::CaseInsensitive))
+                        rows << QString::number(ordinal) + QStringLiteral("=") + line.mid(1);
+                    ordered.append(line.mid(1));
+                    ++ordinal;
+                }
+                for (const auto& w : watched) {
+                    if (w.path != path) continue;
+                    const auto pos = ordered.indexOf(w.name);
+                    Diagnostic::write(QStringLiteral("INTEGRITY saved event=%1 profile=%2 elapsedMs=%3 ordinal=%4 before=%5 after=%6 name=%7")
+                        .arg(event, QDir(path).dirName()).arg(w.clock.elapsed()).arg(pos)
+                        .arg(pos > 0 ? ordered.value(pos - 1) : QString(),
+                             pos >= 0 ? ordered.value(pos + 1) : QString(), w.name));
+                }
+            } else if (opened) {
+                for (const auto& raw : data.split('\n')) {
+                    const auto line = raw.trimmed();
+                    if (line.startsWith('[') || line.contains("nest=") || line.contains("ownershipSize041="))
+                        rows << QString::fromUtf8(line);
+                }
+            }
+            Diagnostic::write(QStringLiteral("INTEGRITY disk event=%1 profile=%2 file=%3 hash=%4 rows=%5")
+                .arg(event, QDir(path).dirName(), leaf, QString::fromLatin1(digest), rows.join(QStringLiteral("|"))));
+        }
+    } catch (...) {}
+}
+#endif
+
 void migrateExistingProfiles() {
     const auto path = activePath();
     if (path.isEmpty() || ModInfo::getNumMods() == 0) return;
+    const auto completeKey = QStringLiteral("complete");
     QSettings marker(migrationMarker(path), QSettings::IniFormat);
-    if (marker.value(QStringLiteral("complete"), false).toBool()) return;
-    QDir parent(path);
-    if (!parent.cdUp()) return;
-    for (const auto& name : parent.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
-        const auto candidate = parent.filePath(name);
-        if (QFileInfo::exists(QDir(candidate).filePath(QStringLiteral("modlist.txt"))))
-            migrateProfile(candidate, true);
+    const bool complete = marker.value(completeKey, false).toBool();
+    if (marker.status() != QSettings::NoError) {
+        MOBase::reportError(QObject::tr("MO2 Essentials cannot read the profile migration record. Check the profiles folder and restart MO2."));
+        return;
     }
-    migrateProfile(path, true);
-    marker.setValue(QStringLiteral("complete"), true);
+    if (complete) return;
+    QDir parent(path);
+    if (!parent.cdUp() || !parent.isReadable()) {
+        MOBase::reportError(QObject::tr("MO2 Essentials cannot enumerate the profiles folder. Check access and restart MO2."));
+        return;
+    }
+
+    MigrationBatch batch;
+    QStringList failed;
+    const auto activeKey = QDir::cleanPath(path).toCaseFolded();
+    if (!migrateProfile(path, true, batch)) failed.append(QDir(path).dirName());
+    for (const auto& name : parent.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden)) {
+        const auto candidate = parent.filePath(name);
+        if (QDir::cleanPath(candidate).toCaseFolded() == activeKey) continue;
+        if (!QDir(candidate).isReadable()) {
+            deferMigration(candidate);
+            failed.append(name);
+            continue;
+        }
+        if (QFileInfo::exists(QDir(candidate).filePath(QStringLiteral("modlist.txt"))) &&
+            !migrateProfile(candidate, true, batch)) failed.append(name);
+    }
+    if (!failed.isEmpty()) {
+        MOBase::reportError(QObject::tr("MO2 Essentials could not verify separator data for these profiles. "
+            "Avoid editing them. Check profile and separator file permissions, then restart MO2 to retry.\n\n%1")
+            .arg(failed.join(QLatin1Char('\n'))));
+        return;
+    }
+    marker.setAtomicSyncRequired(true);
+    marker.setValue(completeKey, true);
     marker.sync();
+    if (marker.status() != QSettings::NoError || !verifyMigrationFile(migrationMarker(path), [&](QSettings& disk) {
+            return disk.value(completeKey, false).toBool();
+        })) {
+        MOBase::reportError(QObject::tr("MO2 Essentials verified the profiles but could not verify the completion record. "
+            "Check write access to the profiles folder and restart MO2. Converted profiles will be kept."));
+    }
 }
 
 QString pathForProfile(const QString& name) {
@@ -122,6 +364,327 @@ int getNest(const QSharedPointer<ModInfo>& mod) { return getNestForProfile(mod, 
 void setNest(const QSharedPointer<ModInfo>& mod, int nest) { writeProfileValue(mod, QStringLiteral("nest"), nest); }
 int getMaxSize(const QSharedPointer<ModInfo>& mod) { return getMaxSizeForProfile(mod, activePath()); }
 void setMaxSize(const QSharedPointer<ModInfo>& mod, int maxSize) { writeProfileValue(mod, QStringLiteral("ownershipSize041"), maxSize); }
+
+bool subSeparatorsEnabledForProfile(const QString& path) {
+    if (path.isEmpty()) return true; // No active profile yet.
+    if (migrationBlocked(path)) return false;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    return !file.contains(suspensionKey);
+}
+
+namespace {
+using MovementPlan::Kind;
+using MovementPlan::Layout;
+// Numeric native indexes are ephemeral; use names, plus an existing stable
+// separator GUID. A rename/recreation never inherits a saved header by index.
+QString suspensionIdentity(const MovementPlan::Entry& row) {
+    const auto mod = ModInfo::getByIndex(row.id);
+    if (!mod || mod->name().isEmpty()) return {};
+    if (row.kind == Kind::Separator && mod->isSeparator())
+        return QStringLiteral("S:") + separatorId(mod) + QStringLiteral(":") + mod->name();
+    if (row.kind == Kind::Mod && !mod->isSeparator())
+        return QStringLiteral("M:") + mod->name();
+    if (row.kind == Kind::Special)
+        return QStringLiteral("X:") + mod->name();
+    return {};
+}
+
+QByteArray makeCheckpoint(const Layout& rows) {
+    if (!MovementPlan::owners(rows)) return {};
+    QJsonArray records;
+    std::set<QString> identities;
+    for (const auto& row : rows) {
+        const auto identity = suspensionIdentity(row);
+        if (identity.isEmpty() || !identities.insert(identity).second) return {};
+        QJsonObject record;
+        record.insert(QStringLiteral("identity"), identity);
+        record.insert(QStringLiteral("kind"), static_cast<int>(row.kind));
+        record.insert(QStringLiteral("depth"), row.depth);
+        record.insert(QStringLiteral("limit"), row.limit);
+        records.append(record);
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("schema"), 1);
+    root.insert(QStringLiteral("rows"), records);
+    return QJsonDocument(root).toJson(QJsonDocument::Compact);
+}
+
+struct MappedSuspension {
+    Layout saved, current;
+    std::map<int, int> nativeIds;
+};
+std::optional<MappedSuspension> mapCheckpoint(const QByteArray& bytes, const Layout& rows) {
+    QJsonParseError error;
+    const auto doc = QJsonDocument::fromJson(bytes, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
+    const auto root = doc.object();
+    if (root.value(QStringLiteral("schema")).toInt(-1) != 1 ||
+        !root.value(QStringLiteral("rows")).isArray()) return std::nullopt;
+    MappedSuspension mapped;
+    std::map<QString, int> identities;
+    const auto records = root.value(QStringLiteral("rows")).toArray();
+    if (records.isEmpty()) return std::nullopt;
+    for (const auto& record : records) {
+        if (!record.isObject()) return std::nullopt;
+        const auto obj = record.toObject();
+        const auto key = obj.value(QStringLiteral("identity")).toString();
+        const int kind = obj.value(QStringLiteral("kind")).toInt(-1);
+        const int depth = obj.value(QStringLiteral("depth")).toInt(-1);
+        const int limit = obj.value(QStringLiteral("limit")).toInt(-2);
+        const int id = static_cast<int>(mapped.saved.size());
+        if (key.isEmpty() || !identities.emplace(key, id).second ||
+            kind < static_cast<int>(Kind::Mod) || kind > static_cast<int>(Kind::Special) ||
+            depth < 0 || depth > static_cast<int>(Hierarchy::liveDepth) || limit < -1 ||
+            (kind != static_cast<int>(Kind::Separator) && (depth != 0 || limit != -1)))
+            return std::nullopt;
+        mapped.saved.push_back({id, static_cast<Kind>(kind), depth, limit});
+    }
+    if (!MovementPlan::owners(mapped.saved)) return std::nullopt;
+    int next = static_cast<int>(mapped.saved.size());
+    std::set<QString> liveIdentities;
+    for (auto row : rows) {
+        const auto key = suspensionIdentity(row);
+        if (key.isEmpty() || !liveIdentities.insert(key).second) return std::nullopt;
+        auto found = identities.find(key);
+        if (found == identities.end()) found = identities.emplace(key, next++).first;
+        if (!mapped.nativeIds.emplace(found->second, row.id).second) return std::nullopt;
+        row.id = found->second;
+        mapped.current.push_back(row);
+    }
+    return mapped;
+}
+} // namespace
+
+namespace {
+QString guardFile(const QString& p) { return QDir(p).filePath(QStringLiteral("EssentialsRestore044.dat")); }
+bool saveAtomic(const QString& p,const QByteArray& bytes) {
+    QSaveFile out(p);
+    return !bytes.isEmpty() && out.open(QIODevice::WriteOnly) && out.write(bytes)==bytes.size() && out.commit();
+}
+QByteArray guardDigest(const QString& p,const QByteArray& pair) {
+    return QCryptographicHash::hash(QDir::cleanPath(p).toUtf8()+'\n'+pair,QCryptographicHash::Sha256).toHex();
+}
+}
+// The passive scan never migrates a profile or assigns a new GUID. It only
+// accepts complete ascending priority lists with existing stable identities.
+std::optional<Layout> inspectRestoreOrder(const QString& p,const std::vector<int>& order) {
+    if (p.isEmpty() || p!=activePath() || migrationBlocked(p) || order.empty() ||
+        order.size()!=static_cast<size_t>(ModInfo::getNumMods())) return {};
+    QSettings ini(metadataPath(p),QSettings::IniFormat);
+    if (ini.value(QStringLiteral("schema"),0).toInt()!=1 || ini.contains(suspensionKey)) return {};
+    Layout result;
+    result.reserve(order.size());
+    std::set<QString> seen;
+    std::set<int> indexes;
+    bool restoreScanReachedSpecialRows=false;
+    for (const auto id:order) {
+        if (id<0 || static_cast<size_t>(id)>=order.size() || !indexes.insert(id).second) return {};
+        const auto mod=ModInfo::getByIndex(id);
+        if (!mod) return {};
+        if (mod->hasAutomaticPriority() || mod->isBackup() || mod->isOverwrite()) {
+            restoreScanReachedSpecialRows=true;
+            result.push_back({id,Kind::Special});
+        } else if (restoreScanReachedSpecialRows) return {};
+        else if (!mod->isSeparator()) result.push_back({id,Kind::Mod});
+        else {
+            const auto guid=mod->pluginSetting(Plugin::METADATA_NAMESPACE,QStringLiteral("separatorId043"),QString()).toString();
+            if (guid.isEmpty() || !seen.insert(guid).second) return {};
+            const auto prefix=QStringLiteral("separators/")+guid+QStringLiteral("/");
+            bool d=false,l=false;
+            int depth=ini.value(prefix+QStringLiteral("nest"),0).toInt(&d);
+            int limit=ini.value(prefix+QStringLiteral("ownershipSize041"),-1).toInt(&l);
+            if (!d || !l || depth<0 || limit < -1) return {};
+            result.push_back({id,Kind::Separator,depth,limit});
+        }
+    }
+    if (ini.status()!=QSettings::NoError || activePath()!=p) return {};
+    return result;
+}
+
+void recordRestorePair(const QString& p,const Layout& before,const Layout& after) noexcept {
+    try {
+        if (p.isEmpty() || p!=activePath() || !subSeparatorsEnabledForProfile(p) ||
+            MovementPlan::ids(before)==MovementPlan::ids(after)) return;
+        std::map<int,MovementPlan::Entry> indexed;
+        for (const auto& row: after) indexed.emplace(row.id,row);
+        Layout candidate;
+        for (const auto& row: before) candidate.push_back(indexed.at(row.id));
+        if (!RestoreGuard::matches(before,after,candidate)) return;
+        const auto a=makeCheckpoint(before), b=makeCheckpoint(after);
+        if (a.isEmpty() || b.isEmpty()) return;
+        const QByteArray pair=a+'\n'+b;
+        if (saveAtomic(guardFile(p),guardDigest(p,pair)+'\n'+pair)) {
+            MO2_TRACE(QStringLiteral("RESTORE checkpoint saved profile=%1").arg(QDir(p).dirName()));
+        } else { MO2_TRACE(QStringLiteral("RESTORE checkpoint unavailable")); }
+    } catch (...) {}
+}
+std::optional<Layout> matchingRestore(const QString& p,const Layout& live) {
+    if (p.isEmpty() || p!=activePath() || !subSeparatorsEnabledForProfile(p)) return {};
+    QFile file(guardFile(p));
+    if (!file.open(QIODevice::ReadOnly) || file.size()>32*1024*1024) return {};
+    const auto lines=file.readAll().split('\n');
+    if (lines.size()!=3 || guardDigest(p,lines[1]+'\n'+lines[2])!=lines[0]) return {};
+    auto decode=[&](const QByteArray& data)->Layout {
+        auto mapped=mapCheckpoint(data,live);
+        if (!mapped || mapped->saved.size()!=live.size()) return {};
+        for (auto& row: mapped->saved) {
+            const auto it=mapped->nativeIds.find(row.id);
+            if (it==mapped->nativeIds.end()) return {};
+            row.id=it->second;
+        }
+        return mapped->saved;
+    };
+    auto old=decode(lines[1]);
+    if (!RestoreGuard::matches(old,decode(lines[2]),live)) return {};
+    return old;
+}
+bool writeRestoreFields(const QString& p,const Layout& from,const Layout& to,bool backup) {
+    if (p.isEmpty() || activePath()!=p || migrationBlocked(p) || from.size()!=to.size()) return false;
+    QSettings ini(metadataPath(p),QSettings::IniFormat);
+    ini.setAtomicSyncRequired(true);
+    ini.sync();
+    if (ini.status()!=QSettings::NoError || ini.contains(suspensionKey)) return false;
+    std::map<QString,int> fields;
+    std::set<QString> guids;
+    for (size_t i=0;i<from.size();++i) {
+        const auto& a=from[i]; const auto& b=to[i];
+        if (a.id!=b.id || a.kind!=b.kind) return false;
+        if (a.kind!=Kind::Separator) continue;
+        const auto mod=ModInfo::getByIndex(a.id);
+        if (!mod || !mod->isSeparator() || !guids.insert(separatorId(mod)).second) return false;
+        if (a.depth!=b.depth) fields.emplace(valueKey(mod,QStringLiteral("nest")),b.depth);
+        if (a.limit!=b.limit) fields.emplace(valueKey(mod,QStringLiteral("ownershipSize041")),b.limit);
+    }
+    if (fields.empty()) return false;
+    if (backup) {
+        QFile input(metadataPath(p));
+        if (!input.open(QIODevice::ReadOnly)) return false;
+        const auto bytes=input.readAll();
+        if (input.error()!=QFileDevice::NoError || bytes.size()!=input.size() ||
+            !saveAtomic(metadataPath(p)+QStringLiteral(".pre-restore.bak"),bytes)) return false;
+    }
+    if (activePath()!=p) return false;
+    for (const auto& [key,val]:fields) ini.setValue(key,val);
+    ini.sync();
+    if (ini.status()!=QSettings::NoError) return false;
+    for (const auto& [key,val]:fields) if (ini.value(key,-999).toInt()!=val) return false;
+    return true;
+}
+
+bool suspendSubSeparators(const QString& path, const MovementPlan::Layout& before) {
+    if (path.isEmpty() || path != activePath() || !QDir(path).exists()) return false;
+    if (!ensureProfile(path)) return false;
+    std::set<QString> seenHeaders;
+    for (const auto& row:before) {
+        if (row.kind!=Kind::Separator) continue;
+        const auto mod=ModInfo::getByIndex(row.id);
+        if (!mod || !mod->isSeparator() || !seenHeaders.insert(separatorId(mod)).second) return false;
+    }
+    const auto bytes = makeCheckpoint(before);
+    if (bytes.isEmpty()) return false;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    file.setAtomicSyncRequired(true);
+    if (file.contains(suspensionKey) || file.status() != QSettings::NoError) return false;
+    file.setValue(suspensionKey, bytes);
+    file.sync();
+    QSettings readback(metadataPath(path), QSettings::IniFormat);
+    const bool ok = file.status() == QSettings::NoError && readback.status() == QSettings::NoError &&
+        readback.value(suspensionKey).toByteArray() == bytes;
+    MO2_TRACE(QStringLiteral("suspension checkpoint saved=%1 rows=%2").arg(ok ? 1 : 0).arg(static_cast<qulonglong>(before.size())));
+    return ok;
+}
+
+// A failed disable only added a marker. Remove it solely if it is still
+// our checkpoint and the underlying fields still match the original tree.
+bool rollbackSuspension(const QString& path, const Layout& before) {
+    if (path.isEmpty() || path!=activePath()) return false;
+    QSettings file(metadataPath(path),QSettings::IniFormat);
+    file.setAtomicSyncRequired(true);
+    file.sync();
+    const auto bytes=makeCheckpoint(before);
+    if (bytes.isEmpty() || file.status()!=QSettings::NoError ||
+        file.value(suspensionKey).toByteArray()!=bytes) return false;
+    for (const auto& row:before) {
+        if (row.kind!=Kind::Separator) continue;
+        const auto mod=ModInfo::getByIndex(row.id);
+        bool depthOk=false, limitOk=false;
+        const int depth=file.value(valueKey(mod,QStringLiteral("nest")),0).toInt(&depthOk);
+        const int limit=file.value(valueKey(mod,QStringLiteral("ownershipSize041")),-1).toInt(&limitOk);
+        if (!depthOk || !limitOk || depth!=row.depth || limit!=row.limit) return false;
+    }
+    if (path!=activePath()) return false;
+    file.remove(suspensionKey);
+    file.sync();
+    return file.status()==QSettings::NoError && subSeparatorsEnabledForProfile(path);
+}
+
+bool recoverSuspendedState(const QString& path) {
+    if (path.isEmpty() || path != activePath() || !QDir(path).exists()) return false;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    file.setAtomicSyncRequired(true);
+    if (file.contains(suspensionKey)) return true;
+    const auto bytes = file.value(recoveryKey).toByteArray();
+    if (bytes.isEmpty()) return false;
+    file.setValue(suspensionKey, bytes);
+    file.sync();
+    QSettings readback(metadataPath(path), QSettings::IniFormat);
+    return file.status() == QSettings::NoError && readback.status() == QSettings::NoError &&
+        readback.value(suspensionKey).toByteArray() == bytes;
+}
+
+std::optional<SuspensionResume> resumeSubSeparators(const QString& path, const Layout& rows) {
+    if (path.isEmpty() || path != activePath() || migrationBlocked(path) || !QDir(path).exists()) return std::nullopt;
+    QSettings file(metadataPath(path), QSettings::IniFormat);
+    file.setAtomicSyncRequired(true);
+    const auto bytes = file.value(suspensionKey).toByteArray();
+    if (bytes.isEmpty() || file.status() != QSettings::NoError) return std::nullopt;
+    const auto mapped = mapCheckpoint(bytes, rows);
+    if (!mapped) return std::nullopt;
+    const auto planned = SuspensionPlan::reconcile(mapped->saved, mapped->current);
+    if (!planned) return std::nullopt;
+    MO2_TRACE(QStringLiteral("suspension plan exact_order=%1 profile=%2")
+        .arg(MovementPlan::ids(mapped->saved)==MovementPlan::ids(mapped->current) ? 1 : 0).arg(path));
+    SuspensionResume result{planned->layout, planned->restored, planned->flattened, planned->changedBlocks};
+    std::map<QString, int> metadata;
+    for (auto& row : result.expected) {
+        row.id = mapped->nativeIds.at(row.id);
+        if (row.kind != Kind::Separator) continue;
+        const auto mod = ModInfo::getByIndex(row.id);
+        if (!mod || !mod->isSeparator()) return std::nullopt;
+        if (!metadata.emplace(valueKey(mod, QStringLiteral("nest")), row.depth).second ||
+            !metadata.emplace(valueKey(mod, QStringLiteral("ownershipSize041")), row.limit).second)
+            return std::nullopt;
+    }
+    // Commit the metadata and mode marker together. A verified backup remains
+    // in the same profile and can re-suspend if native tree verification fails.
+    if (path != activePath() || MovementPlan::ids(result.expected) != MovementPlan::ids(rows) ||
+        !MovementPlan::owners(result.expected)) return std::nullopt;
+    file.setValue(recoveryKey, bytes);
+    for (const auto& [key, value] : metadata) file.setValue(key, value);
+    file.remove(suspensionKey);
+    file.sync();
+    QSettings readback(metadataPath(path), QSettings::IniFormat);
+    bool ok = file.status() == QSettings::NoError && readback.status() == QSettings::NoError &&
+        !readback.contains(suspensionKey) && readback.value(recoveryKey).toByteArray() == bytes;
+    for (const auto& [key, value] : metadata) {
+        bool converted = false;
+        const int observed = readback.value(key).toInt(&converted);
+        if (!converted || observed != value) ok = false;
+    }
+    if (!ok) {
+        // Restore the checkpoint without touching the MO2 priority list. If
+        // readback failed, explicitly retain the original bytes for recovery.
+        QSettings recovery(metadataPath(path), QSettings::IniFormat);
+        recovery.setAtomicSyncRequired(true);
+        recovery.setValue(suspensionKey, bytes);
+        recovery.sync();
+        MO2_TRACE(QStringLiteral("suspension resume metadata verification failed"));
+        return std::nullopt;
+    }
+    MO2_TRACE(QStringLiteral("suspension resume metadata verified=1 restored=%1 flattened=%2 changed_blocks=%3")
+        .arg(result.restored).arg(result.flattened).arg(result.changedBlocks));
+    return result;
+}
 
 // MO2 2.5.2 registers the name and loads its settings before calling init().
 // The public API cannot read settings of an unregistered legacy plugin.
@@ -249,10 +812,10 @@ bool Settings::pluginState() const { return m_organizer.isPluginEnabled(Plugin::
 void Settings::traceCurrentSettings() const {
 #ifdef MO2_ESSENTIALS_DIAGNOSTIC
     try {
-        MO2_TRACE(QStringLiteral("SETTINGS startup begin plugin_enabled=%1").arg(pluginState() ? 1 : 0));
-        for (const auto* settingKey : {keys::alwaysShowSize, keys::debugNaming,
+        MO2_TRACE(QStringLiteral("SETTINGS startup begin plugin_enabled=%1 sub_separators_enabled=%2").arg(pluginState() ? 1 : 0).arg(subSeparatorsEnabled() ? 1 : 0));
+        for (const auto* settingKey : {keys::alwaysShowSize,
             keys::detachmentOrdering, keys::separatorOwnership, keys::dragDropBehavior,
-            keys::directSeparatorNesting,
+            keys::directSeparatorNesting, keys::maximumNestingDepth,
             keys::subIndentation, keys::adaptiveTransition, keys::hierarchyFadeRange,
             keys::hierarchyFadeLength, keys::adjacentBoundary, keys::visualGuides,
             keys::guideColor, keys::guideThickness, keys::guideTransition,
@@ -278,13 +841,13 @@ void Settings::traceCurrentSettings() const {
 }
 
 QList<MOBase::PluginSetting> Settings::pluginSetting() {
-    // Numbered keys keep the general options above the four hotkeys.
+    // Keep the existing preference keys stable across upgrades.
     return {
-        {keys::alwaysShowSize, QObject::tr("Always show the number of mods in a separator."), false},
-        {keys::debugNaming, QObject::tr("Use technical context-menu action names."), false},
+        {keys::alwaysShowSize, QObject::tr("Show the direct item count beside non-empty separator names."), false},
         {keys::detachmentOrdering, QObject::tr("Detachment Ordering: 0 Original Priority, 1 Detachment Sequence."), 1},
         {keys::separatorOwnership, QObject::tr("Separator group behavior: 0 Preserve membership, 1 Automatic adoption for eligible complete separator group moves."), 0},
         {keys::directSeparatorNesting, QObject::tr("Direct separator nesting: 0 Disabled, 1 Enabled. Only direct separator-on-header drops; ordinary mod drops, context menu and hotkeys are unaffected."), 0},
+        {keys::maximumNestingDepth, QObject::tr("Maximum depth for new sub-separator nesting (1–5). Existing deeper branches and Undo/Redo are preserved."), 1},
         {keys::dragDropBehavior, QObject::tr("Detachment placement: 0 Above sub-separators, 1 Below sub-separators."), 1},
         {keys::subIndentation, QObject::tr("Additional sub-separator indentation in pixels (0–24)."), 12},
 #if MO2_ESSENTIALS_EXPERIMENTAL_DRAG_COLOR
@@ -303,8 +866,8 @@ QList<MOBase::PluginSetting> Settings::pluginSetting() {
         {keys::mainIdentifier, QObject::tr("Main separator identifier: 0 Standard, 1 Double Chevron, 2 Horizontal Cap, 3 Combined."), 0},
         {keys::collapseHotkey, QObject::tr("Collapse all separators."), QString("G")},
         {keys::focusHotkey, QObject::tr("Collapse other separators."), QString("Shift+G")},
-        {keys::nestHotkey, QObject::tr("Move under previous separator (Qt key sequence)."), QString("Ctrl+Alt+S")},
-        {keys::detachHotkey, QObject::tr("Move out with mods (Qt key sequence)."), QString("Ctrl+Alt+D")},
+        {keys::nestHotkey, QObject::tr("Nest Under Previous Separator (Qt key sequence)."), QString("Ctrl+Alt+S")},
+        {keys::detachHotkey, QObject::tr("Detach with Mods (Qt key sequence)."), QString("Ctrl+Alt+D")},
         {keys::redoHotkey, QObject::tr("Redo last recorded action."), QString("Ctrl+R")},
         {keys::undoHotkey, QObject::tr("Undo last recorded action."), QString("Ctrl+Z")},
     };
@@ -380,7 +943,6 @@ QString Settings::detachHotkey() const { return m_organizer.pluginSetting(Plugin
 QString Settings::undoHotkey() const { return m_organizer.pluginSetting(Plugin::NAME, keys::undoHotkey).toString(); }
 QString Settings::redoHotkey() const { return m_organizer.pluginSetting(Plugin::NAME, keys::redoHotkey).toString(); }
 
-bool Settings::debugNaming() const { return m_organizer.pluginSetting(Plugin::NAME, keys::debugNaming).toBool(); }
 
 bool Settings::alwaysShowSize() const {
 	return m_organizer.pluginSetting(Plugin::NAME, keys::alwaysShowSize).toBool();
@@ -411,7 +973,15 @@ bool Settings::automaticAdoption() const {
     return value.isValid() && value.toInt() == 1;
 }
 
+int Settings::maximumNestingDepth() const {
+    const auto value = m_organizer.pluginSetting(Plugin::NAME, keys::maximumNestingDepth);
+    return value.isValid() ? std::clamp(value.toInt(), 1, static_cast<int>(Hierarchy::liveDepth)) : 1;
+}
+
+bool Settings::subSeparatorsEnabled() const { return subSeparatorsEnabledForProfile(activePath()); }
+
 bool Settings::directSeparatorNesting() const {
+    if (!subSeparatorsEnabled()) return false;
     const auto value = m_organizer.pluginSetting(Plugin::NAME, keys::directSeparatorNesting);
     return value.isValid() && value.toInt() == 1;
 }

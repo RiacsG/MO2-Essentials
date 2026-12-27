@@ -1,0 +1,24 @@
+# Local build products and personal settings
+/build/
+/out/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+.vs/
+.vscode/
+*.dll
+*.lib
+*.pdb
+*.obj
+*.log
+*.user
+*.zip
+*.7z
+
+# Private test and backup material
+/srcbase/
+/Verification/
+/Source Backups/
+/DLL Outputs/
+/Source Reviews/
+/GitHub/

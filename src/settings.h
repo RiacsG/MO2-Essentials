@@ -10,6 +10,7 @@
 #include <QSharedPointer>
 
 #include <pluginsetting.h>
+#include "movementplan.h"
 
 class ModInfo;
 
@@ -19,7 +20,29 @@ class IOrganizer;
 
 namespace SubSeparator {
 
+std::optional<MovementPlan::Layout> inspectRestoreOrder(const QString&,const std::vector<int>&);
+void recordRestorePair(const QString&,const MovementPlan::Layout&,const MovementPlan::Layout&) noexcept;
+std::optional<MovementPlan::Layout> matchingRestore(const QString&,const MovementPlan::Layout&);
+bool writeRestoreFields(const QString&,const MovementPlan::Layout&,const MovementPlan::Layout&,bool);
 void migrateExistingProfiles();
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+#define MO2_INTEGRITY_TIMING
+void traceCommit(const QString&, const QString&, const QString&, int) noexcept;
+void traceObservedParent(const QString&, const QString&, const QString&, int) noexcept;
+void traceWatchFiles(const QString&) noexcept;
+void traceIntegrityDisk(const QString& path, const QString& event, bool force = true) noexcept;
+#endif
+bool subSeparatorsEnabledForProfile(const QString& path);
+// A checkpoint lives in the existing profile metadata file. The setting is
+// profile-local, and both variants honor the suspended state on restart.
+bool suspendSubSeparators(const QString& path, const MovementPlan::Layout& before);
+struct SuspensionResume {
+    MovementPlan::Layout expected;
+    int restored = 0, flattened = 0, changedBlocks = 0;
+};
+std::optional<SuspensionResume> resumeSubSeparators(const QString& path, const MovementPlan::Layout& flat);
+bool rollbackSuspension(const QString&, const MovementPlan::Layout&);
+bool recoverSuspendedState(const QString& path);
 QString pathForProfile(const QString& name);
 int getNestForProfile(const QSharedPointer<ModInfo>& mod, const QString& path);
 int getMaxSizeForProfile(const QSharedPointer<ModInfo>& mod, const QString& path);
@@ -58,12 +81,12 @@ public:
 		static constexpr auto detachHotkey = "07_detachHotkey";
 		static constexpr auto undoHotkey = "09_undoHotkey";
 		static constexpr auto redoHotkey = "08_redoHotkey";
-		static constexpr auto debugNaming = "02_debugNaming";
 		static constexpr auto alwaysShowSize = "01_alwaysShowSize";
 		static constexpr auto subIndentation = "05_subSeparatorIndentation";
 		static constexpr auto detachmentOrdering = "05_detachmentOrdering";
         static constexpr auto separatorOwnership = "05_separatorOwnership";
         static constexpr auto directSeparatorNesting = "05_directSeparatorNesting";
+        static constexpr auto maximumNestingDepth = "05_maximumNestingDepth";
 		static constexpr auto dragDropBehavior = "05_dragDropBehavior";
 	};
 
@@ -83,7 +106,6 @@ public:
 	QString detachHotkey() const;
 	QString undoHotkey() const;
 	QString redoHotkey() const;
-	bool debugNaming() const;
 	bool alwaysShowSize() const;
     int subIndentation() const;
 	int visualGuides() const;
@@ -105,6 +127,8 @@ public:
 	int detachmentOrdering() const;
     bool automaticAdoption() const;
     bool directSeparatorNesting() const;
+    bool subSeparatorsEnabled() const;
+    int maximumNestingDepth() const;
 
 private:
 	Settings(MOBase::IOrganizer& organizer);

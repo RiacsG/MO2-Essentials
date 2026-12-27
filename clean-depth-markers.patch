@@ -1,0 +1,17 @@
+--- a/src/override.cpp
++++ b/src/override.cpp
+@@ -855,11 +855,11 @@
+ 	QStyledItemDelegate::paint(painter, opt, index);
+ 
+ 	if (index.column() == 0 && modInfo->isSeparator()) {
+-		auto level = getNest(modInfo);
+ 		QRect rect(opt.rect);
+ 		rect.adjust(5, 0, 5, 0);
+-		QString str("#");
+-		str = 0 <= level && level < 7 ? str.repeated(level) : str + QString::number(level);
++		// Clean variant: nesting is stored in separator metadata (getNest),
++		// not in the displayed name. Do not paint visible depth markers.
++		QString str;
+ 
+ 		if (auto maxSize = getMaxSize(modInfo); 0 <= maxSize || Settings::instance().alwaysShowSize()) {
+ 			if (str.length() != 0)

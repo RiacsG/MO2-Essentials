@@ -17,6 +17,9 @@ class ModInfo;
 
 namespace SubSeparator::Override {
 
+// Replace only the native Version-column delegate while Essentials is active.
+QAbstractItemDelegate* createVersionDelegate(::ModListView* view, QAbstractItemDelegate* native);
+
 class ModListView : public ::ModListView {
 public:
 	ModListView() = delete;

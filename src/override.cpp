@@ -1,4 +1,8 @@
 #include "override.h"
+#include "hierarchy.h"
+#include "deepplan.h"
+#include "shallowplan.h"
+#include "guideplan.h"
 
 #include <memory>
 #include <ranges>
@@ -7,7 +11,13 @@
 #include <boost/container/flat_set.hpp>
 
 #include <QApplication>
+#include <QFontMetrics>
 #include <QInputDialog>
+#include <QItemDelegate>
+#include <QIcon>
+#include <QImage>
+#include <QPixmap>
+#include <QPointer>
 #include <QPainter>
 #include <QPainterPath>
 #include <QHeaderView>
@@ -55,7 +65,7 @@ void walkDescendantIndex(const QAbstractItemModel& model, const std::function<vo
 }
 void walkDescendantIndex(const QModelIndex& parent, const std::function<void(const QModelIndex&)>& func) {
 	auto model = parent.model();
-	if (!parent.isValid() && !model && !model->hasChildren(parent))
+	if (!parent.isValid() || !model || !model->hasChildren(parent))
 		return;
 	auto currentIndex = model->index(0, parent.column(), parent);
 	walkDescendantIndex(*model, func, currentIndex);
@@ -226,15 +236,120 @@ std::set<int32_t> ModListView::contents(const QModelIndex& index, bool* includeC
 }
 
 namespace {
+// MO2 2.5.2's Version delegate (modlistversiondelegate.cpp) aggregates only
+// direct children. Keep its original rendering for every unaffected cell.
+class RecursiveVersionDelegate final : public QItemDelegate {
+public:
+    RecursiveVersionDelegate(::ModListView* view, QAbstractItemDelegate* native)
+        : QItemDelegate(view), m_view(view), m_native(native) {}
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        return m_native ? m_native->sizeHint(option, index) : QItemDelegate::sizeHint(option, index);
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        const auto row = index.siblingAtColumn(0);
+        const auto* model = m_view->model();
+        bool nestedChildren = false;
+        if (row.isValid() && model && m_view->hasCollapsibleSeparators() &&
+            m_view->m_core->settings().interface().collapsibleSeparatorsIcons(ModList::COL_VERSION) &&
+            !m_view->isExpanded(row)) {
+            for (int i = 0; i < model->rowCount(row); ++i) {
+                if (model->hasChildren(model->index(i, 0, row))) {
+                    nestedChildren = true;
+                    break;
+                }
+            }
+        }
+        if (!nestedChildren) {
+            if (m_native) m_native->paint(painter, option, index);
+            else m_view->itemDelegate()->paint(painter, option, index);
+            return;
+        }
+
+        // Native base rendering and icon geometry, with recursive aggregation
+        // instead of querying only the direct children. No version checks over
+        // the network; ModInfo reports the locally available version status.
+        m_view->itemDelegate()->paint(painter, option, index);
+        bool downgrade = false, upgrade = false;
+        const auto versionAggregationModCount = ModInfo::getNumMods();
+        walkDescendantIndex(row, [&](const QModelIndex& child) {
+            const auto value = child.data(ModList::IndexRole);
+            if (!value.isValid() || (downgrade && upgrade)) return;
+            const auto id = value.toUInt();
+            if (id >= versionAggregationModCount) return;
+            const auto info = ModInfo::getByIndex(id);
+            if (!info) return;
+            downgrade = downgrade || info->downgradeAvailable();
+            upgrade = upgrade || info->updateAvailable();
+        });
+
+        const int margin = m_view->style()->pixelMetric(QStyle::PM_FocusFrameHMargin, nullptr, m_view) + 1;
+        QStyleOptionViewItem opt(option);
+        const int sz = m_view->style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, m_view);
+        opt.decorationSize = QSize(sz, sz);
+        opt.decorationAlignment = Qt::AlignCenter;
+        if (upgrade) {
+            const QIcon icon(":/MO/gui/update_available");
+            const QPixmap pixmap = decoration(opt, icon);
+            QSize pm = icon.actualSize(opt.decorationSize);
+            pm.rwidth() += 2 * margin;
+            opt.rect.setRect(opt.rect.x(), opt.rect.y(), pm.width(), opt.rect.height());
+            drawDecoration(painter, opt, opt.rect, pixmap);
+            opt.rect.adjust(opt.decorationSize.width() + margin, 0, 0, 0);
+        }
+        if (downgrade) {
+            const QIcon icon(":/MO/gui/warning");
+            const QPixmap pixmap = decoration(opt, icon);
+            QSize pm = icon.actualSize(opt.decorationSize);
+            pm.rwidth() += 2 * margin;
+            opt.rect.setRect(opt.rect.x(), opt.rect.y(), pm.width(), opt.rect.height());
+            drawDecoration(painter, opt, opt.rect, pixmap);
+        }
+    }
+
+private:
+    ::ModListView* m_view;
+    QPointer<QAbstractItemDelegate> m_native;
+};
+}
+
+QAbstractItemDelegate* createVersionDelegate(::ModListView* view, QAbstractItemDelegate* native) {
+    return new RecursiveVersionDelegate(view, native);
+}
+
+namespace {
+// Cache only structural depth, never view positions, expansion or model indexes.
+// Rebuilt with the priority tree, so filtering/scrolling/expansion do not stale geometry.
+QPointer<::ModListByPriorityProxy> guideTree;
+std::set<int> guideBranchParents;
+std::map<int, int> guideRootDepth;
+QModelIndex guideRootOf(QModelIndex index) {
+    while (index.parent().isValid()) index = index.parent();
+    return index.siblingAtColumn(ModList::COL_NAME);
+}
+int guideDepthFor(const ::ModListView* view, const QModelIndex& index) {
+    if constexpr (Hierarchy::liveDepth == 1) return 0;
+    if (!index.isValid() || !guideTree || guideTree.data() != view->m_byPriorityProxy ||
+        !view->hasCollapsibleSeparators() || view->sortOrder() != Qt::AscendingOrder ||
+        view->sortColumn() != ModList::COL_PRIORITY) return 0;
+    const auto root = guideRootOf(index);
+    const auto found = guideRootDepth.find(root.data(ModList::IndexRole).toInt());
+    return found == guideRootDepth.end() ? 0 : found->second;
+}
 // Apply the same offset to a nested separator and its owned rows. Native
 // positive indentation keeps its original geometry and branch hit testing.
-int nestedVisualOffset(const QModelIndex& index, int nativeIndent, const QRect& rect) {
+int nestedVisualOffset(const QModelIndex& index, int nativeIndent, const QRect& rect, int deepest = 1) {
     if (nativeIndent != 0 || !index.isValid() || !index.parent().isValid()) return 0;
     const int requested = Settings::instance().subIndentation();
     if (requested == 0) return 0;
     const auto mod = ModInfo::getByIndex(index.data(ModList::IndexRole).toInt());
-    if (!mod || (!mod->isSeparator() && !index.parent().parent().isValid())) return 0;
-    return std::min(requested, std::max(0, rect.width() - rect.height() - 16));
+    if (!mod) return 0;
+    int level = 0;
+    for (auto parent = index.parent(); parent.isValid(); parent = parent.parent()) ++level;
+    if (!mod->isSeparator()) --level;
+    return GuidePlan::adaptiveOffset(requested, level, rect.width() - rect.height() - 16, deepest);
 }
 }
 
@@ -242,7 +357,7 @@ QRect ModListView::visualRect_(const QModelIndex& index) const {
 	QRect rect = QTreeView::visualRect(index);
 	if (index.isValid() && index.column() == 0) {
 		if (indentation() == 0)
-			rect.adjust(rect.height() + nestedVisualOffset(index, 0, rect), 0, 0, 0);
+			rect.adjust(rect.height() + nestedVisualOffset(index, 0, rect, guideDepthFor(this, index)), 0, 0, 0);
 		else if (index.parent().isValid() &&
 				 !ModInfo::getByIndex(index.data(ModList::IndexRole).toInt())->isSeparator())
 			rect.adjust(-indentation(), 0, 0, 0);
@@ -347,12 +462,34 @@ struct HierarchyFade {
         return QBrush(gradient);
     }
 };
+// Follow only the visible last-child path. Work is bounded by hierarchy
+// depth, not by the number of installed mods.
+QModelIndex visibleBranchEnd(const QTreeView* view, QModelIndex endpoint) {
+    while (endpoint.isValid() && view->isExpanded(endpoint) &&
+        endpoint.model()->rowCount(endpoint) > 0)
+        endpoint = endpoint.model()->index(endpoint.model()->rowCount(endpoint)-1, ModList::COL_NAME, endpoint);
+    return endpoint;
+}
+// Rebuilt with the actual priority tree. Avoid scanning every mod of a
+// large leaf group for each painted row.
+bool hasSeparatorChildren(const ::ModListView* view, const QModelIndex& parent) {
+    if (!parent.isValid()) return false;
+    if (guideTree && guideTree.data() == view->m_byPriorityProxy &&
+        !guideBranchParents.contains(parent.data(ModList::IndexRole).toInt())) return false;
+    const auto* model = parent.model();
+    for (int row = 0; row < model->rowCount(parent); ++row) {
+        const auto child = model->index(row, ModList::COL_NAME, parent);
+        const auto value = child.data(ModList::IndexRole);
+        if (!value.isValid()) continue;
+        const auto info = ModInfo::getByIndex(value.toUInt());
+        if (info && info->isSeparator()) return true;
+    }
+    return false;
+}
 HierarchyFade hierarchyFadeFor(const QTreeView* view, const QModelIndex& main) {
     if (!main.isValid()) return {};
     const auto* model = main.model();
-    auto endpoint = model->index(model->rowCount(main)-1, ModList::COL_NAME, main);
-    if (endpoint.isValid() && view->isExpanded(endpoint) && model->hasChildren(endpoint))
-        endpoint = model->index(model->rowCount(endpoint)-1, ModList::COL_NAME, endpoint);
+    const auto endpoint = visibleBranchEnd(view, model->index(model->rowCount(main)-1, ModList::COL_NAME, main));
     const QRect head = view->visualRect(main), endpointRect = view->visualRect(endpoint);
     if (!head.isValid() || !endpointRect.isValid()) return {};
     const qreal end = endpointRect.bottom()+1.0;
@@ -363,6 +500,31 @@ HierarchyFade hierarchyFadeFor(const QTreeView* view, const QModelIndex& main) {
     const qreal length = maximum == 0 ? available * Settings::instance().hierarchyFadeRange() / 100.0 : std::min(available,qreal(maximum));
     if (length <= 0) return {};
     return {end-length,end,true,0};
+}
+// The last visible descendant of the preceding sibling is the previous
+// row, not necessarily that sibling's header. Collapse and filtering are
+// handled by the live view/model, so no flat priority arithmetic is needed.
+QModelIndex previousGuideRow(const QTreeView* view, const QModelIndex& index) {
+    if (!index.isValid() || !index.parent().isValid()) return {};
+    if (index.row() == 0) return index.parent().siblingAtColumn(ModList::COL_NAME);
+    return visibleBranchEnd(view, index.sibling(index.row()-1, ModList::COL_NAME));
+}
+QModelIndex nextGuideBranch(const QModelIndex& index) {
+    for (auto cursor = index; cursor.isValid() && cursor.parent().isValid(); cursor = cursor.parent()) {
+        const auto next = cursor.sibling(cursor.row()+1, ModList::COL_NAME);
+        if (next.isValid()) return next;
+    }
+    return {};
+}
+QModelIndex guideAnchor(const QModelIndex& index) {
+    if (!index.isValid()) return {};
+    const auto mod = ModInfo::getByIndex(index.data(ModList::IndexRole).toInt());
+    return mod && mod->isSeparator() ? index.siblingAtColumn(ModList::COL_NAME) :
+        index.parent().siblingAtColumn(ModList::COL_NAME);
+}
+qreal guideAnchorX(const QTreeView* view, const QRect& header) {
+    const int width = view->indentation() == 0 ? header.height() : view->indentation();
+    return branchCenterX(header.left(), width);
 }
 bool dragFeedbackActive(int id) {
     if constexpr (EnableDragFeedbackFadeOverride) {
@@ -409,6 +571,82 @@ QColor normalGuideColor(int mode, const QPalette& palette) {
     }
     return resolved;
 }
+// One stroke follows the entire visible branch through all depths. Keep the
+// legacy one-layer renderer unchanged; the caller selects this only for a
+// main group that actually contains a second or deeper separator level.
+void paintRecursiveGuide(const ::ModListView* view, QPainter* painter,
+                         const QStyleOptionViewItem& option, const QModelIndex& index,
+                         const QModelIndex& root) {
+    if (!index.parent().isValid() || !root.isValid() || !view->isExpanded(root)) return;
+    const auto current = guideAnchor(index);
+    const auto previous = guideAnchor(previousGuideRow(view,index));
+    if (!current.isValid() || !previous.isValid()) return;
+    const QRect currentRect = view->visualRect(current);
+    const QRect previousRect = view->visualRect(previous);
+    if (!currentRect.isValid() || !previousRect.isValid()) return;
+    const qreal currentX = guideAnchorX(view,currentRect);
+    const qreal previousX = guideAnchorX(view,previousRect);
+    const qreal top = option.rect.top();
+    const qreal height = option.rect.height();
+    const auto currentMod = ModInfo::getByIndex(index.data(ModList::IndexRole).toInt());
+    const bool arrow = currentMod && currentMod->isSeparator() && index.model()->hasChildren(index);
+    auto& settings = Settings::instance();
+    const auto plan = GuidePlan::row(previousX,currentX,height,arrow,settings.guideTransition());
+    if (plan.count == 0) return;
+    const QColor normal = normalGuideColor(settings.guideColor(),option.palette);
+    const auto ink = [&](const QModelIndex& owner) {
+        const int id = owner.data(ModList::IndexRole).toInt();
+        return Plugin::s_previewOwners.contains(id) ? QColor(220,65,65) :
+               Plugin::s_previewReceiving.contains(id) ? QColor(121,198,139) : normal;
+    };
+    const QColor previousInk = ink(previous), currentInk = ink(current);
+    const auto fade = hierarchyFadeFor(view,root);
+    const qreal available = fade.end-view->visualRect(root).bottom()-1.0;
+    const auto feedbackFade = adjustedHierarchyFade(fade,available);
+    const auto tint = [&](qreal y) {
+        const qreal raw = std::clamp(y/height,qreal(0),qreal(1));
+        const qreal t = settings.extendedDragColor() ? std::clamp(raw*1.25+0.10,qreal(0),qreal(1)) : raw;
+        QColor color = QColor::fromRgbF(previousInk.redF()+(currentInk.redF()-previousInk.redF())*t,
+            previousInk.greenF()+(currentInk.greenF()-previousInk.greenF())*t,
+            previousInk.blueF()+(currentInk.blueF()-previousInk.blueF())*t);
+        const auto& selectedFade = (isDragFeedbackInk(previousInk) || isDragFeedbackInk(currentInk)) ? feedbackFade : fade;
+        color.setAlphaF(static_cast<float>(selectedFade.alpha(top+y)));
+        return color;
+    };
+    painter->save();
+    QRect clip = option.rect;
+    // The native item rect may begin after its indentation gutter. Extend
+    // to the actual Name column only, never into neighboring columns.
+    clip.setLeft(view->header()->sectionViewportPosition(ModList::COL_NAME));
+    painter->setClipRect(clip,Qt::IntersectClip);
+    painter->setRenderHint(QPainter::Antialiasing,true);
+    const qreal width = settings.guideThickness();
+    for (std::size_t part = 0; part < plan.count; ++part) {
+        const auto& segment = plan.segments[part];
+        const qreal begin = top+segment.fromY, end = top+segment.toY;
+        const qreal fromX = segment.fromX, toX = segment.toX, middle = (begin+end)/2.0;
+        QPainterPath path;
+        path.moveTo(fromX,begin);
+        switch (segment.shape) {
+            case GuidePlan::Shape::Curve: path.cubicTo(fromX,middle,toX,middle,toX,end); break;
+            case GuidePlan::Shape::Step: path.lineTo(fromX,middle); path.lineTo(toX,middle); path.lineTo(toX,end); break;
+            default: path.lineTo(toX,end); break;
+        }
+        QLinearGradient gradient(fromX,begin,fromX,end);
+        gradient.setColorAt(0,tint(segment.fromY));
+        gradient.setColorAt(1,tint(segment.toY));
+        // Preserve the shared fade onset rather than interpolating across
+        // an entire row when the configured fade starts partway through it.
+        if (fade.active && fade.start > begin && fade.start < end)
+            gradient.setColorAt((fade.start-begin)/(end-begin),tint(fade.start-top));
+        painter->setPen(QPen(QBrush(gradient),width,Qt::SolidLine,Qt::FlatCap,Qt::RoundJoin));
+        painter->drawPath(path);
+    }
+    if (index.parent() == root && index.row() == 0 && (settings.mainIdentifier() & 2))
+        painter->fillRect(QRectF(previousX-5.0,top,10.0,width),tint(0));
+    painter->restore();
+}
+
 }
 
 void ModListView::drawBranches_(QPainter* painter, const QRect& rect, const QModelIndex& index) const {
@@ -463,6 +701,37 @@ void ModListView::mouseEvent(QMouseEvent* event) {
 	setEditTriggers(triggers);
 	const auto index = indexAt(event->pos());
 	const auto* model = index.model();
+    // Native QTreeView still decides the Shift range and keeps its anchor.
+    // Extend its INTERACTIVE selection layer, not the committed selection:
+    // otherwise the next Shift-click cannot contract the previous range.
+    if (event->type() == QEvent::MouseButtonRelease && event->button() == Qt::LeftButton &&
+        event->modifiers() == Qt::ShiftModifier && event->isAccepted() && index.isValid() &&
+        hasCollapsibleSeparators() && sortOrder() == Qt::AscendingOrder &&
+        sortColumn() == ModList::COL_PRIORITY && selectionModel() &&
+        selectionModel()->isSelected(index.siblingAtColumn(0))) {
+        auto* selection = selectionModel();
+        QItemSelection descendants;
+        const auto selected = selection->selectedRows(0);
+        for (const auto& header : selected) {
+            const auto value = header.data(ModList::IndexRole);
+            if (!value.isValid() || !model->hasChildren(header)) continue;
+            const auto mod = ModInfo::getByIndex(value.toUInt());
+            if (!mod || !mod->isSeparator()) continue;
+            walkDescendantIndex(header, [&](const auto& child) {
+                if (!selection->isSelected(child) && (child.flags() & Qt::ItemIsSelectable))
+                    descendants.select(child, child);
+            });
+        }
+        if (!descendants.isEmpty()) {
+            auto range = selection->selection();
+            range.merge(descendants, QItemSelectionModel::Select);
+            selection->select(range, QItemSelectionModel::Select | QItemSelectionModel::Rows |
+                QItemSelectionModel::Current);
+            MO2_TRACE(QStringLiteral("shift range selected rows=%1")
+                .arg(static_cast<qulonglong>(selection->selectedRows(0).size())));
+        }
+        return;
+    }
 	if (event->isAccepted() && hasCollapsibleSeparators() && index.isValid() && model->hasChildren(index)) {
 		bool isAltModified = event->modifiers() & Qt::AltModifier;
 		if (isAltModified && (event->modifiers() & Qt::ControlModifier)) {
@@ -552,6 +821,85 @@ void ModListView::onExternalFolderDropped(const QUrl& url, int priority) {
 	scrollToAndSelect(indexModelToView(m_core->modList()->index(index, 0)));
 }
 
+namespace {
+// Guard both the preview and the commit. A host may send a drop without a preview.
+bool blockedFilteredModDrop(const ::ModListByPriorityProxy& proxy, const ModListDropInfo& info,
+                            [[maybe_unused]] const char* callback) {
+    if (!info.isModDrop()) return false;
+    const auto* owner = proxy.QObject::parent();
+    const bool ownerValid = owner && owner->inherits("ModListView");
+    if (ownerValid && !static_cast<const ::ModListView*>(owner)->isFilterActive()) return false;
+
+    // Only a valid view has a known filter state. -1 means the owner was unavailable.
+    MO2_TRACE(QStringLiteral("DROP_GUARD callback=%1 ownerValid=%2 filter=%3 rejected=1")
+        .arg(QString::fromLatin1(callback)).arg(ownerValid ? 1 : 0).arg(ownerValid ? 1 : -1));
+    return true;
+}
+
+struct RecursiveDrop {
+    bool handled = false;
+    std::optional<MovementPlan::Layout> before, expected;
+    std::vector<int> moving;
+};
+RecursiveDrop recursiveDrop(const ::ModListByPriorityProxy& proxy,
+    const ModListDropInfo& info, Qt::DropAction action, int row, const QModelIndex& parent) {
+    RecursiveDrop result;
+    if constexpr (Hierarchy::liveDepth == 1) return result;
+    if (!info.isModDrop() || action != Qt::MoveAction || proxy.m_sortOrder != Qt::AscendingOrder)
+        return result;
+    const auto* target = parent.isValid()
+        ? static_cast<const ::ModListByPriorityProxy::TreeItem*>(parent.internalPointer()) : &proxy.m_Root;
+    if (!target) return result;
+    bool deepTree = false;
+    for (const auto& item : proxy.m_IndexToItem) {
+        const auto* node = item.second.get();
+        if (node && node->mod && node->mod->isSeparator() && node->parent &&
+            node->parent != &proxy.m_Root && node->parent->parent != &proxy.m_Root) {
+            deepTree = true;
+            break;
+        }
+    }
+    const bool onItem = row == -1 && target != &proxy.m_Root;
+    bool experimentalDirect = false, hasHeader = false;
+    for (auto id : info.rows()) {
+        const auto found = proxy.m_IndexToItem.find(id);
+        if (found == proxy.m_IndexToItem.end() || !found->second->mod) continue;
+        if (!found->second->mod->isSeparator()) continue;
+        hasHeader = true;
+        if (onItem && (target->parent != &proxy.m_Root ||
+            std::any_of(found->second->children.begin(), found->second->children.end(),
+                [](const auto* child) { return child->mod && child->mod->isSeparator(); })))
+            experimentalDirect = true;
+    }
+    if (!deepTree && !experimentalDirect) return result;
+    result.handled = true;
+    if (onItem && (!target->mod || !target->mod->isSeparator() ||
+        (hasHeader && !Settings::instance().directSeparatorNesting()))) return result;
+    if (row < 0 && !onItem) return result;
+    if (row > static_cast<int>(target->children.size())) return result;
+    // Preserve the native expanded-header insertion zone.
+    if (row > 0 && target->children[static_cast<std::size_t>(row-1)]->mod->isSeparator() &&
+        proxy.m_dropExpanded && proxy.m_dropPosition == ModListView::DropPosition::BelowItem) {
+        target = target->children[static_cast<std::size_t>(row-1)];
+        row = 0;
+    }
+    if (onItem && !hasHeader && Settings::instance().dragDropBehavior() == 0) {
+        for (std::size_t i=0; i<target->children.size(); ++i)
+            if (target->children[i]->mod->isSeparator()) { row=static_cast<int>(i); break; }
+    }
+    const int owner = target == &proxy.m_Root ? -1 : static_cast<int>(target->index);
+    const int anchor = row >= 0 && row < static_cast<int>(target->children.size())
+        ? static_cast<int>(target->children[static_cast<std::size_t>(row)]->index) : -1;
+    result.before = Plugin::plannedLayout();
+    if (!result.before) return result;
+    const auto& draggedRows = info.rows();
+    result.moving.assign(draggedRows.begin(), draggedRows.end());
+    result.expected = DeepPlan::relocate(*result.before, result.moving, owner, anchor, true);
+    if (result.expected && !MovementPlan::respectsDepthAdmission(*result.before, *result.expected,
+        Settings::instance().maximumNestingDepth())) result.expected.reset();
+    return result;
+}
+}
 bool ModListByPriorityProxy::canDropMimeData_(
 	const QMimeData* data, Qt::DropAction action, int row, int column, const QModelIndex& parent) const {
 	const ModListDropInfo dropInfo(data, m_core);
@@ -559,7 +907,23 @@ bool ModListByPriorityProxy::canDropMimeData_(
 	if (!dropInfo.isValid() || dropInfo.isLocalFileDrop()) {
 		return QAbstractProxyModel::canDropMimeData(data, action, row, column, parent);
 	}
-
+	if (blockedFilteredModDrop(*this, dropInfo, "canDropMimeData")) { Plugin::setPreviewOwners({}); return false; }
+    const auto recursive = recursiveDrop(*this, dropInfo, action, row, parent);
+    if (recursive.handled) {
+        std::set<int> leaving, receiving;
+        if (recursive.expected && Plugin::s_previewDrag) {
+            const auto old = MovementPlan::owners(*recursive.before);
+            const auto next = MovementPlan::owners(*recursive.expected);
+            if (old && next) for (int id : recursive.moving) {
+                const int from = old->at(id), to = next->at(id);
+                if (from == to) continue;
+                if (from >= 0) leaving.insert(from);
+                if (to >= 0) receiving.insert(to);
+            }
+        }
+        Plugin::setPreviewOwners(std::move(leaving), std::move(receiving));
+        return recursive.expected.has_value();
+    }
 	if (dropInfo.isModDrop()) {
 		if (action)
 
@@ -643,6 +1007,19 @@ bool ModListByPriorityProxy::dropMimeData_(
 	const ModListDropInfo dropInfo(data, m_core);
 	MO2_TRACE_SCOPE("dropMimeData");
 	MO2_TRACE(QStringLiteral("row=%1 column=%2 mod_drop=%3").arg(row).arg(column).arg(dropInfo.isModDrop() ? 1 : 0));
+	if (blockedFilteredModDrop(*this, dropInfo, "dropMimeData")) { Plugin::setPreviewOwners({}); return false; }
+    const auto recursive = recursiveDrop(*this, dropInfo, action, row, parent);
+    if (recursive.handled) {
+        if (!recursive.expected) { Plugin::setPreviewOwners({}); return false; }
+        Plugin::recordMovement(true, [&]() {
+            if (Settings::instance().automaticAdoption())
+                MO2_TRACE(QStringLiteral("recursive drop: explicit ownership (deeper automatic adoption deferred)"));
+            const bool committed = Plugin::applyDeepMovement(*recursive.before, *recursive.expected, recursive.moving);
+            MO2_TRACE(QStringLiteral("recursive drop verified=%1").arg(committed ? 1 : 0));
+            return committed;
+        });
+        return false; // Native internal mod-drop convention.
+    }
 	const bool nestOnTarget = parent.isValid() && row == -1;
 	// Reject unsupported second-level nesting even if dropMimeData is invoked
 	// without the view first calling canDropMimeData.
@@ -678,6 +1055,21 @@ bool ModListByPriorityProxy::dropMimeData_(
     MO2_TRACE(QStringLiteral("drop ownership mode=%1").arg(Settings::instance().automaticAdoption() ?
         QStringLiteral("Automatic adoption") : QStringLiteral("Preserve ownership")));
 	return Plugin::recordMovement(dropInfo.isModDrop(), [&]() -> bool {
+    // Keep native flat lists, imports, non-priority views and the already
+    // qualified recursive path unchanged. Protect shallow internal moves
+    // when sub-separators exist, including the first explicit nesting drop.
+    const bool guardedShallow = dropInfo.isModDrop() && action == Qt::MoveAction &&
+        m_sortOrder == Qt::AscendingOrder &&
+        ((nestOnTarget && [&]() {
+            const auto& rows = dropInfo.rows();
+            return std::any_of(rows.begin(), rows.end(), [](int id) {
+                const auto mod = ModInfo::getByIndex(id);
+                return mod && mod->isSeparator();
+            });
+        }()) || std::any_of(m_IndexToItem.begin(), m_IndexToItem.end(), [&](const auto& entry) {
+            const auto* node = entry.second.get();
+            return node && node->mod && node->mod->isSeparator() && node->parent && node->parent != &m_Root;
+        }));
 	int sourceRow = -1;
 
 	if (dropInfo.isLocalFileDrop()) {
@@ -694,6 +1086,9 @@ bool ModListByPriorityProxy::dropMimeData_(
 			parentItem = &m_Root;
 			parentNest = -1;
 		}
+
+        if (guardedShallow && (row < -1 || (row == -1 && !nestOnTarget) ||
+            row > static_cast<int>(parentItem->children.size()))) return false;
 
         if (m_sortOrder == Qt::AscendingOrder && nestOnTarget && dropInfo.isModDrop() &&
             parentItem != &m_Root && parentNest == 0 &&
@@ -740,7 +1135,12 @@ bool ModListByPriorityProxy::dropMimeData_(
 			}
 
 			boost::container::flat_set<int> dropIndexes{dropInfo.rows().begin(), dropInfo.rows().end()};
-			if (dropIndexes.size() == 0 || dropIndexes.contains(parentItem->index)) {
+            if (guardedShallow && (dropIndexes.empty() ||
+                (parentItem != &m_Root && dropIndexes.contains(parentItem->index)))) {
+                MO2_TRACE(QStringLiteral("shallow drop rejected: empty selection or selected destination"));
+                return false;
+            }
+			if (!guardedShallow && (dropIndexes.size() == 0 || dropIndexes.contains(parentItem->index))) {
 				Plugin::s_dropPosition = {parentItem == &m_Root ? -1 : parentItem->index, row};
 				MO2_TRACE(QStringLiteral("forward native drop sourceRow=%1").arg(sourceRow));
 				return sourceModel()->dropMimeData(data, action, sourceRow, column, QModelIndex());
@@ -792,15 +1192,37 @@ bool ModListByPriorityProxy::dropMimeData_(
                 const auto found = m_IndexToItem.find(dropRowsByPriority.front());
                 if (found != m_IndexToItem.end() && found->second->mod->isSeparator()) {
                     const auto* header = found->second.get();
-                    std::vector<int> complete{static_cast<int>(header->index)};
-                    for (const auto* child : header->children) {
-                        complete.push_back(static_cast<int>(child->index));
-                        for (const auto* grandchild : child->children)
-                            complete.push_back(static_cast<int>(grandchild->index));
-                    }
+                    // Record the entire branch in native priority order.
+                    // A partial drag must never qualify for block replay.
+                    std::vector<int> complete;
+                    const auto appendBranch = [&](auto&& visit, const TreeItem* node) -> void {
+                        complete.push_back(static_cast<int>(node->index));
+                        for (const auto* descendant : node->children) visit(visit, descendant);
+                    };
+                    appendBranch(appendBranch, header);
                     if (complete == dropRowsByPriority) Plugin::queueGroupMove(complete);
                     else Plugin::queuePartialMainExpansion(complete, dropRowsByPriority);
                 }
+            }
+            if (guardedShallow) {
+                const auto before = Plugin::plannedLayout();
+                const int destination = parentItem == &m_Root ? -1 : static_cast<int>(parentItem->index);
+                const int anchor = sourceRow == static_cast<int>(ModInfo::getNumMods()) ? -1 : sourceRow;
+                const auto planned = before ? ShallowPlan::plan(*before, dropRowsByPriority, destination,
+                    anchor, nestOnTarget, Settings::instance().automaticAdoption()) : std::nullopt;
+                if (!planned || planned->expected == *before) {
+                    MO2_TRACE(QStringLiteral("shallow drop rejected: unsafe ownership or unchanged layout"));
+                    return false;
+                }
+                MO2_TRACE(QStringLiteral("shallow drop plan destination=%1 anchor=%2 ids=%3")
+                    .arg(destination).arg(planned->anchor).arg(Diagnostic::ids(dropRowsByPriority)));
+                [[maybe_unused]] const bool committed = Plugin::applyPlannedMovement(*before, planned->expected, [&]() {
+                    if (MovementPlan::ids(*before) != MovementPlan::ids(planned->expected))
+                        sourceModel()->dropMimeData(data, action, sourceRow, column, QModelIndex());
+                    return true; // Native internal drops may return false after moving.
+                }, true);
+                MO2_TRACE(QStringLiteral("shallow drop verified=%1").arg(committed ? 1 : 0));
+                return false; // Preserve MO2's internal mod-drop convention.
             }
 			std::vector<int> separatorStack{};
 			boost::container::flat_set<int> parents{};
@@ -890,47 +1312,66 @@ void ModListByPriorityProxy::buildTree() {
 		return;
 
 	m_Root = {};
+    guideTree = this;
+    guideBranchParents.clear();
+    guideRootDepth.clear();
 
 	for (auto& [index, item] : m_IndexToItem) {
 		item->children.clear();
 	}
 
-	TreeItem* root = &m_Root;
+	Hierarchy::Path<TreeItem*> path(&m_Root);
 	TreeItem* overwrite = nullptr;
 	std::vector<TreeItem*> backups;
 
 	const auto profilePath = pathForProfile(m_profile->name());
 	auto& ibp = m_profile->getAllIndexesByPriority();
-	if (m_sortOrder == Qt::AscendingOrder) {
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+    MO2_TRACE(QStringLiteral("INTEGRITY tree profile=%1 ascending=%2").arg(m_profile->name()).arg(m_sortOrder == Qt::AscendingOrder ? 1 : 0));
+    traceIntegrityDisk(profilePath, QStringLiteral("tree"), false);
+#endif
+    if (m_sortOrder == Qt::AscendingOrder) {
 		for (const auto& [priority, index] : ibp) {
 			auto modInfo = ModInfo::getByIndex(index);
 			TreeItem* item = m_IndexToItem[index].get();
 
 			if (modInfo->isSeparator()) {
-				int nest = std::min(1, getNestForProfile(modInfo, profilePath));
-				if (nest && root == &m_Root) nest = 0;
-				
-				// A separator at depth N ends the previous separator at depth >= N.
-				// Only nested separators have explicit ownership limits.
-				while (root != &m_Root && (root->parent == &m_Root ? 0 : 1) >= nest)
-					root = root->parent;
-				item->parent = root;
-				root->children.push_back(item);
-				root = item;
-			} else if (modInfo->isOverwrite()) {
+				const int requestedLevel = getNestForProfile(modInfo, profilePath);
+                item->parent = path.separator(item, requestedLevel);
+#ifdef MO2_ESSENTIALS_DIAGNOSTIC
+                try {
+                    const auto guid = modInfo->pluginSetting(Plugin::METADATA_NAMESPACE, QStringLiteral("separatorId043"), QString()).toString();
+                    const auto owner = item->parent == &m_Root ? QStringLiteral("<root>") : item->parent->mod->name();
+                    traceObservedParent(profilePath, modInfo->name(), owner, static_cast<int>(priority));
+                    int shownLevel = 0;
+                    for (auto* ancestor = item->parent; ancestor && ancestor != &m_Root; ancestor = ancestor->parent) ++shownLevel;
+                    Diagnostic::write(QStringLiteral("INTEGRITY header profile=%1 priority=%2 id=%3 guid=%4 stored=%5 visible=%6 limit=%7 parent=%8 name=%9")
+                        .arg(m_profile->name()).arg(static_cast<int>(priority)).arg(static_cast<int>(index)).arg(guid)
+                        .arg(requestedLevel).arg(shownLevel).arg(getMaxSizeForProfile(modInfo, profilePath)).arg(owner, modInfo->name()));
+                } catch (...) {}
+#endif
+                item->parent->children.push_back(item);
+                if (item->parent != &m_Root) {
+                    guideBranchParents.insert(static_cast<int>(item->parent->index));
+                    auto* root = item;
+                    int depth = 0;
+                    while (root->parent != &m_Root) { root = root->parent; ++depth; }
+                    if (depth > 1) {
+                        auto& deepest = guideRootDepth[static_cast<int>(root->index)];
+                        deepest = std::max(deepest, depth);
+                    }
+                }
+            } else if (modInfo->isOverwrite()) {
 				item->parent = &m_Root;
 				overwrite = item;
 			} else if (modInfo->isBackup()) {
 				item->parent = &m_Root;
 				backups.push_back(item);
 			} else {
-                if (root != &m_Root && root->parent != &m_Root) {
-                    const int limit = getMaxSizeForProfile(root->mod, profilePath);
-                    if (limit >= 0 && root->children.size() >= static_cast<size_t>(limit))
-                        root = root->parent;
-                }
-				item->parent = root;
-				root->children.push_back(item);
+                item->parent = path.ordinaryMod([&profilePath](const TreeItem* header) {
+                    return getMaxSizeForProfile(header->mod, profilePath);
+                });
+                item->parent->children.push_back(item);
 			}
 		}
 		m_Root.children.insert(
@@ -955,6 +1396,7 @@ void ModListByPriorityProxy::buildTree() {
 		m_Root.children.insert(
 			m_Root.children.end(), std::make_move_iterator(backups.begin()), std::make_move_iterator(backups.end()));
 	}
+    Plugin::scheduleHierarchyCheck();
 }
 
 QString lockAbovePositionByIndex(::ModListView& view, const QModelIndex& index) {
@@ -1063,7 +1505,8 @@ void ModListViewActions::createEmptyMod(const QModelIndex& index) const {
 		m_core.modList()->changeModPriority(mIndex, newPriority);
 	}
 
-	m_view->scrollToAndSelect(m_view->indexModelToView(m_core.modList()->index(mIndex, 0)));
+	if (!Plugin::selectCreatedMod(*m_view, name))
+		m_view->scrollToAndSelect(m_view->indexModelToView(m_core.modList()->index(mIndex, 0)));
 }
 
 void ModListViewActions::createSeparator(const QModelIndex& index) const {
@@ -1099,20 +1542,10 @@ void ModListViewActions::createSeparator(const QModelIndex& index) const {
 		if (m_view->sortOrder() == Qt::AscendingOrder) {
 			auto priorityIndex = m_view->m_byPriorityProxy->mapFromSource(index);
 			if (modInfo->isSeparator()) {
-				while (priorityIndex.isValid()) {
-					if (auto siblingIndex = priorityIndex.siblingAtRow(priorityIndex.row() + 1);
-						siblingIndex.isValid()) {
-						newPriority =
-							m_core.currentProfile()->getModPriority(siblingIndex.data(ModList::IndexRole).toInt());
-						break;
-					}
-					priorityIndex = priorityIndex.parent();
-				}
-				newNest = 0; // New separators start independent; nest explicitly via drop or hotkey.
-				if (auto maxSize = getMaxSize(modInfo); 0 <= maxSize) {
-					setMaxSize(modInfo, maxSize + 1);
-					newMaxSize = 0;
-				}
+				// Native "Create separator above" always creates an independent
+				// main at the clicked header. The dedicated Essentials action
+				// handles safe nested/sibling insertion separately.
+				newPriority = m_core.currentProfile()->getModPriority(modIndex);
 			} else {
 				newPriority = m_core.currentProfile()->getModPriority(modIndex);
 				if (auto parentIndex = priorityIndex.parent(); parentIndex.isValid()) {
@@ -1150,7 +1583,8 @@ void ModListViewActions::createSeparator(const QModelIndex& index) const {
 		ModInfo::getByIndex(mIndex)->setColor(*c);
 	}
 
-	m_view->scrollToAndSelect(m_view->indexModelToView(m_core.modList()->index(mIndex, 0)));
+	if (!Plugin::selectCreatedSeparator(*m_view, name))
+		m_view->scrollToAndSelect(m_view->indexModelToView(m_core.modList()->index(mIndex, 0)));
 }
 
 int ModListViewActions::findInstallPriority(const QModelIndex& index) const {
@@ -1181,6 +1615,112 @@ int ModListViewActions::findInstallPriority(const QModelIndex& index) const {
 	return newPriority;
 }
 
+namespace {
+// A style can substitute its own selected text color inside CE_ItemViewItem.
+// Compare two tiny, offscreen items so the panel, focus frame and gradients
+// cancel out. Never read the viewport or paint a second panel over the row.
+QColor selectedCountInk(const QStyle* style, const QStyleOptionViewItem& nameOpt,
+                        QPalette::ColorGroup group) {
+    const QColor fallback = nameOpt.palette.color(group, QPalette::HighlightedText);
+    QStyleOptionViewItem countProbeOption(nameOpt);
+    countProbeOption.rect = QRect(0, 0, 48, 32);
+    countProbeOption.displayAlignment = Qt::AlignCenter;
+    countProbeOption.features.setFlag(QStyleOptionViewItem::HasDecoration, false);
+    countProbeOption.features.setFlag(QStyleOptionViewItem::HasCheckIndicator, false);
+    countProbeOption.icon = QIcon();
+    // Use a thick stroke to include fully covered pixels even at small UI sizes.
+    countProbeOption.font.setPixelSize(20);
+    countProbeOption.font.setBold(true);
+    countProbeOption.fontMetrics = QFontMetrics(countProbeOption.font);
+    const auto render = [&](const QString& text) {
+        QImage image(countProbeOption.rect.size(), QImage::Format_RGB32);
+        if (image.isNull()) return image;
+        image.fill(countProbeOption.palette.color(group, QPalette::Base));
+        countProbeOption.text = text;
+        QPainter probe(&image);
+        probe.setFont(countProbeOption.font);
+        style->drawControl(QStyle::CE_ItemViewItem, &countProbeOption, &probe, countProbeOption.widget);
+        probe.end();
+        return image;
+    };
+    // Figure space has the advance of a digit, preserving the selection extent.
+    const QImage blank = render(QStringLiteral("\u2007"));
+    const QImage digit = render(QStringLiteral("8"));
+    if (blank.isNull() || digit.isNull()) return fallback;
+    int greatest = 0;
+    QColor ink = fallback;
+    for (int y = 0; y < digit.height(); ++y) {
+        const auto* before = reinterpret_cast<const QRgb*>(blank.constScanLine(y));
+        const auto* after = reinterpret_cast<const QRgb*>(digit.constScanLine(y));
+        for (int x = 0; x < digit.width(); ++x) {
+            if (before[x] == after[x]) continue;
+            const int r = qRed(after[x]) - qRed(before[x]);
+            const int g = qGreen(after[x]) - qGreen(before[x]);
+            const int b = qBlue(after[x]) - qBlue(before[x]);
+            const int delta = r*r + g*g + b*b;
+            if (delta > greatest) {
+                greatest = delta;
+                ink = QColor::fromRgb(after[x]);
+            }
+        }
+    }
+    return ink;
+}
+
+// The native delegate has already drawn the name. Keep its centering, elision,
+// and model data intact. The count gets only the unused space after the name.
+void paintSeparatorCount(QPainter* painter, const QStyleOptionViewItem& nameOpt, int directRows) {
+    if (directRows <= 0 || nameOpt.text.isEmpty() || (nameOpt.state & QStyle::State_Editing)) return;
+    const auto* widget = nameOpt.widget;
+    const auto* style = widget ? widget->style() : QApplication::style();
+    const int inset = style->pixelMetric(QStyle::PM_FocusFrameHMargin, &nameOpt, widget) + 1;
+    const QRect textArea = style->subElementRect(QStyle::SE_ItemViewItemText, &nameOpt, widget)
+        .adjusted(inset, 0, -inset, 0);
+    const auto& nameMetrics = nameOpt.fontMetrics;
+    const int nameWidth = nameMetrics.horizontalAdvance(nameOpt.text);
+    if (nameWidth <= 0 || nameWidth > textArea.width()) return;
+    const QRect nameRect = QStyle::alignedRect(nameOpt.direction, nameOpt.displayAlignment,
+                                                QSize(nameWidth, nameMetrics.height()), textArea);
+    const int nameBaseline = nameRect.top() + nameMetrics.ascent();
+    // Include overhanging italic glyphs as well as the logical advance.
+    const QRect nameBounds = nameRect.united(nameMetrics.boundingRect(nameOpt.text)
+        .translated(nameRect.left(), nameBaseline));
+
+    QFont countFont(nameOpt.font);
+    countFont.setWeight(QFont::Normal);
+    countFont.setItalic(false);
+    if (countFont.pixelSize() > 0)
+        countFont.setPixelSize(std::max(1, qRound(countFont.pixelSize() * 0.9)));
+    else if (countFont.pointSizeF() > 0)
+        countFont.setPointSizeF(countFont.pointSizeF() * 0.9);
+    const QString countText = QStringLiteral("(%1)").arg(directRows);
+    const QFontMetrics countMetrics(countFont, painter->device());
+    const QRect countInk = countMetrics.boundingRect(countText);
+    const int countGap = std::max(4, nameMetrics.horizontalAdvance(QLatin1Char(' ')));
+    const int inkLeft = nameOpt.direction == Qt::RightToLeft
+        ? nameBounds.left() - countGap - countInk.width()
+        : nameBounds.right() + 1 + countGap;
+    const QPoint countOrigin(inkLeft - countInk.left(), nameBaseline);
+    const QRect cell = nameOpt.rect.adjusted(inset, 0, -inset, 0);
+    if (!cell.contains(countInk.translated(countOrigin))) return;
+
+    const bool selectedRow = nameOpt.state.testFlag(QStyle::State_Selected);
+    const auto paletteGroup = !(nameOpt.state & QStyle::State_Enabled) ? QPalette::Disabled :
+        (nameOpt.state & QStyle::State_Active) ? QPalette::Active : QPalette::Inactive;
+    painter->save();
+    painter->setClipRect(cell, Qt::IntersectClip);
+    painter->setFont(countFont);
+    if (selectedRow) {
+        painter->setPen(selectedCountInk(style, nameOpt, paletteGroup));
+    } else {
+        painter->setPen(nameOpt.palette.color(paletteGroup, QPalette::Text));
+        painter->setOpacity(painter->opacity() * 0.75);
+    }
+    painter->drawText(countOrigin, countText);
+    painter->restore();
+}
+}
+
 void ModListStyledItemDelegate::paint_(
 	QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
 	if (!index.isValid()) {
@@ -1191,11 +1731,14 @@ void ModListStyledItemDelegate::paint_(
 	QStyleOptionViewItem opt(option);
 	auto modInfo = ModInfo::getByIndex(index.data(ModList::IndexRole).toInt());
 	auto indentSize = m_view->indentation();
+    const int deepest = guideDepthFor(m_view,index);
+    const bool recursiveGuides = deepest > 1;
+    const auto root = recursiveGuides ? guideRootOf(index) : QModelIndex{};
 
 	if (index.column() == 0) {
 		if (indentSize == 0) {
 			auto branchSize = option.rect.height();
-			const int nestedOffset = nestedVisualOffset(index, indentSize, option.rect);
+			const int nestedOffset = nestedVisualOffset(index, indentSize, option.rect, deepest);
 			opt.rect.adjust(branchSize + nestedOffset, 0, 0, 0);
 			if (m_view->hasCollapsibleSeparators() && modInfo->isSeparator()) {
 				QStyleOptionViewItem branch;
@@ -1242,16 +1785,14 @@ void ModListStyledItemDelegate::paint_(
     if (index.column() == ModList::COL_NAME && m_view->hasCollapsibleSeparators() &&
         m_view->sortOrder() == Qt::AscendingOrder && m_view->sortColumn() == ModList::COL_PRIORITY &&
         (Settings::instance().visualGuides() & 2)  ) {
+        if (recursiveGuides) paintRecursiveGuide(m_view,painter,option,index,root);
         const auto parent = index.parent();
-        if (parent.isValid() && !parent.parent().isValid()) {
+        if (!recursiveGuides && parent.isValid() && (!parent.parent().isValid() || hasSeparatorChildren(m_view, parent))) {
             const QRect parentRect = m_view->visualRect(parent);
             const qreal start = parentRect.bottom() + 1.0;
-            // The hierarchy has at most one nested separator level. Resolve the
-            // visible endpoint by direct indexing, without walking the subtree.
             const auto* treeModel = index.model();
-            auto endpoint = treeModel->index(treeModel->rowCount(parent) - 1, ModList::COL_NAME, parent);
-            if (endpoint.isValid() && m_view->isExpanded(endpoint) && treeModel->hasChildren(endpoint))
-                endpoint = treeModel->index(treeModel->rowCount(endpoint) - 1, ModList::COL_NAME, endpoint);
+            const auto endpoint = visibleBranchEnd(m_view,
+                treeModel->index(treeModel->rowCount(parent) - 1, ModList::COL_NAME, parent));
             const QRect endRect = m_view->visualRect(endpoint);
             const qreal available = endRect.isValid() ? std::max(qreal(0), endRect.bottom() + 1.0 - start) : 0.0;
             int firstSub = -1, lastSub = -1;
@@ -1278,8 +1819,7 @@ void ModListStyledItemDelegate::paint_(
             const int transition = Settings::instance().guideTransition();
             const bool returnRow = trailing && index.row() == lastSub + 1;
             const auto lastIndex = lastSub >= 0 ? treeModel->index(lastSub, ModList::COL_NAME, parent) : QModelIndex{};
-            const auto lastVisible = lastIndex.isValid() && m_view->isExpanded(lastIndex) && treeModel->hasChildren(lastIndex)
-                ? treeModel->index(treeModel->rowCount(lastIndex)-1, ModList::COL_NAME, lastIndex) : lastIndex;
+            const auto lastVisible = visibleBranchEnd(m_view, lastIndex);
             const auto firstIndex = firstSub >= 0 ? treeModel->index(firstSub, ModList::COL_NAME, parent) : QModelIndex{};
             const QRect firstRect = m_view->visualRect(firstIndex);
             const qreal mainX = branchCenterX(parentRect.left(), indentSize == 0 ? parentRect.height() : indentSize);
@@ -1451,7 +1991,7 @@ void ModListStyledItemDelegate::paint_(
                         }
                     }
                 }
-                if (y0 == start && (Settings::instance().mainIdentifier() & 2) && (solid || fading))
+                if (!parent.parent().isValid() && y0 == start && (Settings::instance().mainIdentifier() & 2) && (solid || fading))
                     painter->fillRect(QRectF(mainX-5.0,start,10.0,width),opacity(mainInk,hierarchy.active ? hierarchy.alpha(start) : solid ? 1.0 : 0.7));
             }
         }
@@ -1461,7 +2001,7 @@ void ModListStyledItemDelegate::paint_(
         const int guides = Settings::instance().visualGuides();
         const auto parent = index.parent();
         const auto parentMod = parent.isValid() ? ModInfo::getByIndex(parent.data(ModList::IndexRole).toInt()) : QSharedPointer<ModInfo>{};
-        if (guides && parentMod && parentMod->isSeparator() && getNest(parentMod) == 1) {
+        if (guides && parentMod && parentMod->isSeparator() && getNest(parentMod) > 0) {
             const bool last = index.row() == index.model()->rowCount(parent) - 1;
             const int colorMode = Settings::instance().guideColor();
             const qreal guideWidth = Settings::instance().guideThickness();
@@ -1470,7 +2010,7 @@ void ModListStyledItemDelegate::paint_(
             const auto nameIndex = index.sibling(index.row(), ModList::COL_NAME);
             const QRect nameRect = m_view->visualRect(nameIndex);
             const QRect parentRect = m_view->visualRect(parent.sibling(parent.row(), ModList::COL_NAME));
-            const int branchWidth = indentSize == 0 ? nameRect.height() : indentSize;
+            const int branchWidth = indentSize == 0 ? (recursiveGuides ? parentRect.height() : nameRect.height()) : indentSize;
             const qreal centerX = branchCenterX(parentRect.left(), branchWidth);
             const int x = static_cast<int>(std::floor(centerX));
             const qreal guideLeft = centerX - guideWidth / 2.0;
@@ -1483,7 +2023,7 @@ void ModListStyledItemDelegate::paint_(
                 guideClip.setLeft(std::min(guideClip.left(), x - 1));
             painter->setClipRect(guideClip, Qt::IntersectClip);
             painter->setRenderHint(QPainter::Antialiasing, true);
-            if (index.column() == ModList::COL_NAME && (guides & 2)) {
+            if (!recursiveGuides && index.column() == ModList::COL_NAME && (guides & 2) && !hasSeparatorChildren(m_view, parent)) {
                 const auto normalHierarchy = hierarchyFadeFor(m_view,parent.parent());
                 const qreal hierarchyAvailable = normalHierarchy.end - m_view->visualRect(parent.parent()).bottom()-1.0;
                 const auto hierarchy = dragFeedbackActive(parent.data(ModList::IndexRole).toInt())
@@ -1493,7 +2033,7 @@ void ModListStyledItemDelegate::paint_(
                     painter->fillRect(QRectF(guideLeft, option.rect.top(), guideWidth, option.rect.height()), hierarchy.brush(line,centerX));
                 } else if (terminal && Settings::instance().hierarchyFadeLength() >= 0) {
                     const auto first = index.model()->index(0, ModList::COL_NAME, parent);
-                    const auto final = index.model()->index(index.model()->rowCount(parent)-1, ModList::COL_NAME, parent);
+                    const auto final = visibleBranchEnd(m_view, index.model()->index(index.model()->rowCount(parent)-1, ModList::COL_NAME, parent));
                     const qreal bottom = m_view->visualRect(final).bottom()+1.0;
                     const qreal available = std::max(qreal(1), bottom-m_view->visualRect(first).top());
                     const int maximum = Settings::instance().hierarchyFadeLength();
@@ -1516,7 +2056,7 @@ void ModListStyledItemDelegate::paint_(
                     // Inspect the next direct child of the main separator, not
                     // a child of the current sub-separator or a root-level row.
                     const auto main = parent.parent();
-                    const auto next = main.isValid()
+                    const auto next = recursiveGuides ? nextGuideBranch(parent) : main.isValid()
                         ? index.model()->index(parent.row() + 1, ModList::COL_NAME, main)
                         : QModelIndex{};
                     const auto nextId = next.data(ModList::IndexRole);
@@ -1536,8 +2076,9 @@ void ModListStyledItemDelegate::paint_(
                 QColor boundaryInk = line;
                 const bool preview = Plugin::s_previewOwners.contains(parent.data(ModList::IndexRole).toInt()) || Plugin::s_previewReceiving.contains(parent.data(ModList::IndexRole).toInt());
                 if (guides & 2) {
-                    const auto normalHierarchy = hierarchyFadeFor(m_view,parent.parent());
-                    const qreal hierarchyAvailable = normalHierarchy.end - m_view->visualRect(parent.parent()).bottom()-1.0;
+                    const auto fadeRoot = recursiveGuides ? root : parent.parent();
+                    const auto normalHierarchy = hierarchyFadeFor(m_view,fadeRoot);
+                    const qreal hierarchyAvailable = normalHierarchy.end - m_view->visualRect(fadeRoot).bottom()-1.0;
                     const auto hierarchy = dragFeedbackActive(parent.data(ModList::IndexRole).toInt())
                         ? adjustedHierarchyFade(normalHierarchy, hierarchyAvailable) : normalHierarchy;
                     boundaryInk.setAlphaF(static_cast<float>(hierarchy.alpha(y)));
@@ -1587,21 +2128,14 @@ void ModListStyledItemDelegate::paint_(
         }
     }
 
-	if (index.column() == 0 && modInfo->isSeparator()) {
-		QRect rect(opt.rect);
-		rect.adjust(5, 0, 5, 0);
-		// Clean variant: nesting is stored in separator metadata (getNest),
-		// not in the displayed name. Do not paint visible depth markers.
-		QString str;
-
-		if (Settings::instance().alwaysShowSize()) {
-			str = "(" + QString::number(index.model()->rowCount(index)) + ")";
-		}
-		painter->save();
-		painter->setPen(QPen(opt.palette.brush(QPalette::Text).color()));
-		painter->drawText(rect, Qt::AlignVCenter | Qt::AlignLeft, str);
-		painter->restore();
-	}
+    if (index.column() == ModList::COL_NAME && modInfo->isSeparator() && Settings::instance().alwaysShowSize()) {
+        const int directRows = index.model()->rowCount(index);
+        if (directRows > 0) {
+            QStyleOptionViewItem nameOpt(opt);
+            initStyleOption(&nameOpt, index);
+            paintSeparatorCount(painter, nameOpt, directRows);
+        }
+    }
 }
 
 }; // namespace SubSeparator::Override

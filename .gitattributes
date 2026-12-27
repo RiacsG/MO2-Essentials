@@ -1,0 +1,3 @@
+# Preserve the exported source bytes, including existing CRLF and LF endings.
+# SOURCE-MANIFEST.sha256 records raw file contents.
+* -text
